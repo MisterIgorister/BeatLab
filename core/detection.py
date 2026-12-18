@@ -43,3 +43,10 @@ def extrema_are_valid(minima, maxima):
 def empty_indices():
     """An empty array of indices (no extrema found yet)."""
     return np.array([], dtype=int)
+
+def suggest_prominence(y):
+    """A good first guess for the prominence: 30 % of the height of the signal."""
+    # we don't use min and max, because one wrong point could change them a lot
+    low = np.percentile(y, 1)       # only 1 % of the points are lower than this
+    high = np.percentile(y, 99)     # only 1 % of the points are higher than this
+    return 0.3 * (high - low)
