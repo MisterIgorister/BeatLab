@@ -16,14 +16,12 @@ def find_extrema(y, prominence, distance=5):
     minima, _ = find_peaks(-y, prominence=prominence, distance=distance)
     maxima, _ = find_peaks(y, prominence=prominence, distance=distance)
 
-    # FIX 7: the check was `not (maxima.any() and minima.any())`. .any() asks "is any VALUE non-zero",
     # not "is the array non-empty", so a single extremum at index 0 counted as "nothing found". .size counts.
     if maxima.size == 0 or minima.size == 0:
         return minima, maxima
 
     if maxima[0] < minima[0]:
         maxima = maxima[1:]
-    # FIX 8: if the only maximum was removed just above, maxima[-1] crashed with IndexError.
     if maxima.size and maxima[-1] > minima[-1]:
         maxima = maxima[:-1]
     return minima, maxima
@@ -31,11 +29,6 @@ def find_extrema(y, prominence, distance=5):
 
 def extrema_are_valid(minima, maxima):
     """True when the extrema form complete beats: at least one maximum, and one maximum less than minima.
-
-    FIX 9: also requires at least one complete beat (2 minima + 1 maximum); with 1 minimum and 0 maxima the
-    count check passed and the analysis window crashed.
-    NOTE (not changed, week 5 of the plan): the count is checked, but not that minima and maxima really
-    alternate (min, max, min, max ...). Two maxima between the same two minima can still slip through.
     """
     return maxima.size > 0 and maxima.size == minima.size - 1
 

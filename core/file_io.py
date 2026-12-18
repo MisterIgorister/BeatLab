@@ -1,37 +1,55 @@
 """Reading recordings from text files. No Qt: can be used and tested without any window."""
 
 
-def read_recording(file_path):
-    """Read time [s] and signal from an AFM text file; returns two lists (x_values, y_values).
+def split_line(line):
+    """Cut one line of a file into its columns."""
+    if ";" in line:
+        return line.split(";")
+    words = line.split()  # cut at spaces and tabs
+    # still one word ("0.5,1.2") or a comma after the first word ("0.5, 1.2"): the commas separate the columns
+    if len(words) == 1 or (len(words) > 1 and words[0].endswith(",")):
+        return line.split(",")
+    return words
 
-    File format: the first two words are a header ("s nm"), after that time and signal alternate.
+
+def to_number(word):
+    """Turn a word into a number; a decimal comma is fine too: "0,25" -> 0.25."""
+    return float(word.replace(",", "."))
+
+
+def read_recording(file_path):
+    """Read a text file with time [s] and signal in its first two columns.
+
+    Returns three lists: times, signal values and the lines that start with "#".
     Raises ValueError with a message for the user when the file cannot be used.
     """
     try:
-        with open(file_path, "r") as file:
-            raw_data = file.read().split()       # all words of the file, in order
-    # FIX 2: other reading problems (no permission, a file in another text encoding) crashed the program;
-    # only FileNotFoundError was caught.
-    except (OSError, UnicodeDecodeError) as error:
+        # errors="replace": a strange letter in the header (for example µ) doesn't stop the reading
+        with open(file_path, "r", encoding="utf-8-sig", errors="replace") as file:
+            lines = file.read().splitlines()  # a list with all lines of the file
+    except OSError as error:
         raise ValueError(f"The file could not be read: {error}")
 
     x_values = []
     y_values = []
-    # word 0 and 1 are the header; from word 2 on: even position = time, odd position = signal
-    for i in range(2, len(raw_data)):
+    info_lines = []
+    for line_number, line in enumerate(lines, start=1):
+        if line.startswith("#"):
+            info_lines.append(line)  # not data: our notes from an exported file
+            continue  # go to the next line
+        columns = split_line(line)
+        if len(columns) < 2:  # an empty line, or a time without its signal
+            continue
         try:
-            number = float(raw_data[i])
+            x = to_number(columns[0])
+            y = to_number(columns[1])
         except ValueError:
-            raise ValueError(f"Invalid value in the file: {raw_data[i]!r}")
-        if i % 2 == 0:
-            x_values.append(number)
-        else:
-            y_values.append(number)
+            if len(x_values) == 0:  # no numbers yet, so this is still the header: skip it
+                continue
+            raise ValueError(f"Line {line_number} of the file can't be read: {line[:50]}")
+        x_values.append(x)
+        y_values.append(y)
 
-    # FIX 3: a file with an odd number of values (a time without its signal) or no values at all
-    # produced x and y of different lengths and crashed later in plot_data / normalise_to_zero.
-    if len(y_values) < len(x_values):
-        x_values = x_values[:len(y_values)]
     if len(x_values) < 3:
-        raise ValueError("The file contains no data (or almost none).")
-    return x_values, y_values
+        raise ValueError("No data found. The file needs two columns with numbers: time and signal.")
+    return x_values, y_values, info_lines

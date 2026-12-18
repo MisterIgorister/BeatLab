@@ -3,14 +3,16 @@
 The window only asks the user for values and shows results; the calculations are in core/, the file writing in
 export/.
 """
+import os
+
 import numpy as np
 from PyQt5.QtWidgets import (QAction, QDockWidget, QDoubleSpinBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                              QMainWindow, QMessageBox, QPushButton, QRadioButton, QSpinBox, QVBoxLayout, QWidget,
-                             QGroupBox, QScrollArea)
-from PyQt5.QtCore import Qt
+                             QGroupBox, QScrollArea, QListWidget)
+from PyQt5.QtCore import QSettings, Qt, QTimer
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 
-from core import detection, file_io, preprocessing
+from core import detection, file_io, preprocessing, steps
 from export import tables
 from gui.analysis_window import AnalysisWindow
 from gui.dialogs import show_error
@@ -42,15 +44,18 @@ class MainWindow(QMainWindow):
         self.history = []
         # states that were undone; Redo takes the last one off this list
         self.redo_list = []
-        # an untouched copy of the signal, exactly as it was in the file
-        self.raw_y_data = np.array([])
-        # the mode chosen before loading: True = Force, False = Deflection
-        self.raw_force_mode = False
+        # the photograph made just after loading; Reset processing goes back to it
+        self.loaded_state = None
         # positions (indices into x_data / y_data) of the found minima and maxima
         self.minima_indices = detection.empty_indices()
         self.maxima_indices = detection.empty_indices()
 
         self.next_step = None
+        self.file_name = ""  # the name of the loaded file
+        self.chosen_force_mode = False  # the mode the user chose before loading: True = Force
+        # the two names say where the settings are kept: organisation and program
+        self.settings = QSettings("BeatLab", "CardioMyoLyser")
+        self.done_steps = []  # the finished steps, each one is a pair (name, values)
 
         # ---- mode
         self.radio_d = QRadioButton("Deflection", self)
@@ -89,7 +94,19 @@ class MainWindow(QMainWindow):
         # small steps for small numbers, big steps for big numbers (100 -> 110, but 1.0 -> 1.1)
         self.prominence_spin.setStepType(QDoubleSpinBox.AdaptiveDecimalStepType)
         self.suggest_button = QPushButton("Suggest", self)
-
+        self.window_spin = QSpinBox(self)
+        self.window_spin.setRange(3, 9999)
+        self.window_spin.setSingleStep(2)  # one click on the arrow: 11 -> 13, so the number stays odd
+        self.window_spin.setValue(11)
+        self.filter_order_spin = QSpinBox(self)
+        self.filter_order_spin.setRange(0, 20)
+        self.filter_order_spin.setValue(3)
+        # arrows or mouse wheel only, the same as in the background box
+        self.filter_order_spin.lineEdit().setReadOnly(True)
+        # ---- log and status bar
+        self.log_list = QListWidget(self)
+        self.log_list.setFocusPolicy(Qt.NoFocus)  # the list is only for reading
+        self.info_label = QLabel("No recording loaded", self)
 
         # a list of pairs: (menu item, its button)
         self.linked_actions = []
@@ -100,6 +117,7 @@ class MainWindow(QMainWindow):
         """Side panel on the left, plot on the right; starting enabled / disabled state; button connections."""
         self.setGeometry(300, 150, 1300, 750)  # x, y, width, height on the screen
         self.setWindowTitle("CardioMyoLyser")
+        self.setAcceptDrops(True)  # files can be dragged into the window
         self.setStyleSheet("font-family: Arial; font-size: 18px;")
 
         plot_column = QVBoxLayout()
@@ -115,6 +133,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central_widget)
 
         self.build_settings_panel()
+        self.build_log_panel()
         self.build_menu_bar()
         self.build_action_bar()  # after the menus, because it uses their actions
 
@@ -144,6 +163,10 @@ class MainWindow(QMainWindow):
         self.suggest_button.clicked.connect(self.suggest_prominence)
         # Enter in the box: the cursor leaves the box, so Ctrl+Z works for our Undo again
         self.prominence_spin.lineEdit().returnPressed.connect(self.setFocus)
+        # Enter in the window box: the cursor leaves it, so Ctrl+Z works for our Undo
+        self.window_spin.lineEdit().returnPressed.connect(self.setFocus)
+        # a new order: draw the dashed line again
+        self.order_spin.valueChanged.connect(self.show_baseline_preview)
 
     def build_side_panel(self):
         """Put all groups of buttons under each other and return them inside a scroll area."""
@@ -178,12 +201,41 @@ class MainWindow(QMainWindow):
             QLabel("Polynomial order"), self.order_spin]))
         panel_layout.addWidget(self.make_group("Extrema", [
             QLabel("Prominence"), self.prominence_spin, self.suggest_button]))
+        panel_layout.addWidget(self.make_group("Savitzky–Golay filter", [
+            QLabel("Window length (points)"), self.window_spin,
+            QLabel("Polynomial order"), self.filter_order_spin]))
         panel_layout.addStretch(1)  # empty space at the bottom
 
         dock = QDockWidget("Settings", self)  # the text is the title of the panel
         dock.setWidget(panel)  # put our panel inside
         dock.setFeatures(QDockWidget.NoDockWidgetFeatures)  # it can't be moved, closed or detached
         self.addDockWidget(Qt.RightDockWidgetArea, dock)  # attach it to the right edge
+
+    def build_log_panel(self):
+        """Create the processing log at the bottom and the status bar under it."""
+        dock = QDockWidget("Processing log", self)
+        dock.setWidget(self.log_list)
+        dock.setFeatures(QDockWidget.NoDockWidgetFeatures)  # it can't be moved or closed
+        self.addDockWidget(Qt.BottomDockWidgetArea, dock)
+        # the bottom right corner belongs to Settings, so that panel keeps its full height
+        self.setCorner(Qt.BottomRightCorner, Qt.RightDockWidgetArea)
+        self.resizeDocks([dock], [130], Qt.Vertical)  # the log is 130 pixels high
+        # statusBar() already exists in every QMainWindow; this text stays on its right side
+        self.statusBar().addPermanentWidget(self.info_label)
+
+    def update_log(self):
+        """Write all finished steps into the log again."""
+        self.log_list.clear()
+        for number, step in enumerate(self.done_steps, start=1):  # enumerate counts: 1, 2, 3...
+            self.log_list.addItem(f"{number}. {steps.step_text(step)}")
+        self.log_list.scrollToBottom()  # the newest step is always visible
+
+    def add_step(self, name, values):
+        """Remember a finished step and show it in the log and in the status bar."""
+        step = (name, values)
+        self.done_steps.append(step)
+        self.update_log()
+        self.statusBar().showMessage("Done: " + steps.step_text(step), 8000)  # 8000 ms = 8 seconds
 
     def make_group(self, title, widgets):
         """Return a frame with a title and the given widgets under each other."""
@@ -256,52 +308,76 @@ class MainWindow(QMainWindow):
         return QMessageBox.question(self, title, text, QMessageBox.Ok | QMessageBox.Retry | QMessageBox.Cancel)
 
     def load_data(self):
-        """Ask for a .txt file, read it (core/file_io.py) and plot it."""
+        """Ask for a file and open it."""
+        if not (self.radio_d.isChecked() or self.radio_f.isChecked()):
+            self.show_error("Select mode first")
+            return
+        file_path, _ = QFileDialog.getOpenFileName(self, "Open Data File", "", "Data Files (*.txt *.csv)")
+        if file_path:  # empty when the user pressed Cancel
+            self.open_file(file_path)
+
+    def open_file(self, file_path):
+        """Read a file and show it; an exported file opens at the step where it was saved."""
+        # a file can be dropped at any time, so check first that nothing is open
+        if self.next_step is not None:
+            self.show_error("A recording is already open. Click Restart first.")
+            return
         if not (self.radio_d.isChecked() or self.radio_f.isChecked()):
             self.show_error("Select mode first")
             return
 
-        file_path, _ = QFileDialog.getOpenFileName(self, "Open Data File", "", "Text Files (*.txt)")
-        if not file_path:            # the user pressed Cancel: not an error, just do nothing
-            return
-
         try:
-            x_values, y_values = file_io.read_recording(file_path)
+            x_values, y_values, lines = file_io.read_recording(file_path)
+            info = steps.read_info(lines, len(x_values))
         except ValueError as error:
             self.show_error(str(error))
             return
 
+        # the data
         self.x_data = np.array(x_values, dtype=float)
         self.y_data = np.array(y_values, dtype=float)
-        # .copy() makes a second, independent array, so the processing steps can't change it
-        self.raw_y_data = self.y_data.copy()
-        # remember the mode, because Calibrate switches it to Force
-        self.raw_force_mode = self.radio_f.isChecked()
-        self.minima_indices = detection.empty_indices()      # extrema of a previous file are no longer valid
-        self.maxima_indices = detection.empty_indices()
+        self.minima_indices = np.array(info["minima"], dtype=int)
+        self.maxima_indices = np.array(info["maxima"], dtype=int)
+        self.next_step = info["next step"]
+        self.done_steps = info["steps"]
 
-        self.plot_data()
+        # the mode: an exported file knows its own; for an ordinary recording the user's choice stays
+        self.chosen_force_mode = self.radio_f.isChecked()  # remember the choice; Restart brings it back
+        if info["mode"] == "Force":
+            self.radio_f.setChecked(True)
+        elif info["mode"] == "Deflection":
+            self.radio_d.setChecked(True)
 
-        self.history.clear()  # a new recording: nothing to undo yet
-        self.redo_list.clear()  # ... and nothing to redo
-        self.next_step = NORMALISE
+        # the names: an exported file remembers the name of the original recording
+        opened_name = os.path.basename(file_path)  # only the name, without the folders
+        self.file_name = info["file"] or opened_name  # "or": if the first one is empty, take the second
+        self.info_label.setText(f"{opened_name}  |  {len(self.x_data)} points")
+
+        # the buttons
         self.radio_f.setDisabled(True)
         self.radio_d.setDisabled(True)
         self.load_data_button.setDisabled(True)
-        self.savgol_button.setEnabled(True)
         self.export_as_txt_button.setEnabled(True)
         self.export_as_csv_button.setEnabled(True)
-        self.update_step_buttons()  # last: the menus copy the final state of the buttons
+        # the filter can be used only once, and only before the extrema are found
+        step_names = [name for name, values in self.done_steps]
+        filter_used = "Savitzky-Golay filter" in step_names
+        self.savgol_button.setEnabled(not filter_used and len(self.maxima_indices) == 0)
+
+        self.add_recent_file(file_path)
+        self.loaded_state = self.get_state()  # photograph of the recording just after loading
+        self.reset_processing()  # shows this photograph: plot, log and buttons
 
     def show_data_format(self):
-        """Explain in a message box which file format load_data() expects."""
+        """Explain in a message box which file format the program expects."""
         message = (
             "Expected Data Format:\n\n"
-            "1. The file should be a plain text file (.txt).\n"
-            "2. The first two tokens (words/numbers) are assumed to be headers or metadata.\n"
-            "3. Following the headers, the data values must be numeric and in alternating order:\n"
-            " - Even-indexed values (starting from the third token) are x-axis data (time in seconds).\n"
-            " - Odd-indexed values are y-axis data (deflection in nm)."
+            "1. A text file (.txt or .csv) with one point per line.\n"
+            "2. The first column is the time in seconds, the second one is the signal (nm or nN).\n"
+            "3. The columns can be separated by spaces, tabs, commas or semicolons.\n"
+            "4. Decimal commas (0,25) are fine, but not in columns separated by commas.\n"
+            "5. Header lines above the numbers are skipped.\n\n"
+            "A file exported from this program opens at the step where you saved it."
         )
         QMessageBox.information(self, "Data Format Information", message)
 
@@ -330,6 +406,7 @@ class MainWindow(QMainWindow):
                 return
 
         self.save_state(before)  # the step is finished, so keep the photograph
+        self.add_step("Calibrate", {"factor": factor})
         self.next_step = ANALYSE
         self.update_step_buttons()
 
@@ -339,8 +416,10 @@ class MainWindow(QMainWindow):
         self.y_data = preprocessing.normalise_to_zero(self.y_data)
         self.plot_data()
         self.save_state(before)  # the step is finished, so keep the photograph
+        self.add_step("Normalise to zero", {})
         self.next_step = BASELINE
         self.update_step_buttons()
+        self.show_baseline_preview()  # the next step is the background, so show it
 
     def find_extrema(self):
         """Find the minima and maxima with the prominence from the settings panel and show them."""
@@ -361,6 +440,7 @@ class MainWindow(QMainWindow):
             return
 
         self.save_state(before)  # the step is finished, so keep the photograph
+        self.add_step("Find extrema", {"prominence": prominence})
         self.savgol_button.setDisabled(True)  # filtering now would move the found extrema
         if self.radio_f.isChecked():  # data loaded as force: no calibration needed
             self.next_step = ANALYSE
@@ -372,6 +452,19 @@ class MainWindow(QMainWindow):
         """Put a suggested prominence into the box; the user can still change it."""
         self.prominence_spin.setValue(detection.suggest_prominence(self.y_data))
 
+    def show_baseline_preview(self):
+        """Draw the background as a dashed line; the signal itself does not change."""
+        # the preview makes sense only when "Remove background" is the next step
+        if self.next_step != BASELINE:
+            return
+        poly_order = self.order_spin.value()
+        baseline = preprocessing.polynomial_baseline(self.y_data, poly_order)
+
+        self.plot_data()  # draw the signal again; this also removes the old dashed line
+        self.canvas.axis.plot(self.x_data, baseline, color="black", linestyle="--", label="Background")
+        self.canvas.axis.legend()  # make the legend again, so "Background" is in it
+        self.canvas.draw()
+
     def remove_background(self):
         """Fit a polynomial baseline (its order comes from the settings panel) and subtract it."""
         before = self.get_state()  # photograph BEFORE the step changes anything
@@ -380,6 +473,7 @@ class MainWindow(QMainWindow):
         self.y_data = self.y_data - baseline
         self.plot_data()
         self.save_state(before)  # the step is finished, so keep the photograph
+        self.add_step("Remove background", {"polynomial order": poly_order})
         self.next_step = EXTREMA
         self.update_step_buttons()
 
@@ -388,42 +482,25 @@ class MainWindow(QMainWindow):
         value, ok = QInputDialog.getDouble(self, title, prompt, decimals=decimals, min=minimum, value=1.0)
         return value if ok else None
 
-    def get_int_value(self, title, prompt, minimum=0, maximum=100):
-        """Ask for a whole number; returns it, or None if the user pressed Cancel."""
-        value, ok = QInputDialog.getInt(self, title, prompt, min=minimum, max=maximum)
-        return value if ok else None
-
     def apply_savgol(self):
-        """Smooth the signal with a Savitzky-Golay filter; OK keeps it (and disables the button),
-        Retry asks for new values, Cancel restores the signal."""
+        """Smooth the signal with a Savitzky-Golay filter; its values come from the settings panel."""
         before = self.get_state()  # photograph BEFORE the step changes anything
-        unfiltered = self.y_data
-        while True:
-            window_length = self.get_int_value("Window Length Setting", "Set the window length value",
-                                               minimum=1, maximum=10001)
-            if window_length is None:
-                return
-            poly_order = self.get_int_value("Polynomial Order Setting", "Set the polynomial order", maximum=20)
-            if poly_order is None:
-                return
+        self.setFocus()  # the cursor leaves the number box, so Ctrl+Z works for our Undo
+        window_length = self.window_spin.value()
+        poly_order = self.filter_order_spin.value()
 
-            try:
-                self.y_data = preprocessing.savitzky_golay(unfiltered, window_length, poly_order)
-            except ValueError as error:
-                self.show_error(str(error))
-                return
-            self.plot_data()
+        try:
+            self.y_data = preprocessing.savitzky_golay(self.y_data, window_length, poly_order)
+        except ValueError as error:  # one of the three checks said no
+            self.show_error(str(error))  # show its message; the signal has not changed
+            return
 
-            response = self.ask("Confirmation", "Proceed with current changes?")
-            if response == QMessageBox.Ok:
-                self.savgol_button.setDisabled(True)
-                self.save_state(before)  # the step is finished, so keep the photograph
-                self.update_step_buttons()  # makes Undo active
-                return
-            self.y_data = unfiltered
-            self.plot_data()
-            if response != QMessageBox.Retry:
-                return
+        self.plot_data()
+        self.save_state(before)  # the step is finished, so keep the photograph
+        self.add_step("Savitzky-Golay filter", {"window length": window_length, "polynomial order": poly_order})
+        self.savgol_button.setDisabled(True)  # the filter can be used only once
+        self.update_step_buttons()  # makes Undo active and updates the menus
+        self.show_baseline_preview()  # the signal has changed, so its background has too
 
     def analyse_data(self):
         """Open the analysis window for the current signal and extrema."""
@@ -441,23 +518,38 @@ class MainWindow(QMainWindow):
         self.analysis_window.analysis_closed.connect(self.update_step_buttons)
 
     def export_data(self, file_format):
-        """Save the current (processed) signal as two columns, file_format "txt" or "csv"."""
+        """Save the current signal as two columns ("txt" or "csv"), with the finished steps above them."""
         file_filter = "Text Files (*.txt)" if file_format == "txt" else "CSV Files (*.csv)"
         file_path, _ = QFileDialog.getSaveFileName(self, "Save file", "", file_filter)
         if not file_path:            # the user pressed Cancel: not an error
             return
-        tables.write_xy(file_path, self.x_data, self.y_data, file_format)
+        mode = "Force" if self.radio_f.isChecked() else "Deflection"
+        # the lines with "#" at the top of the file: mode, next step, finished steps, extrema
+        lines = steps.info_lines(self.file_name, mode, self.next_step, self.done_steps,
+                                 self.minima_indices, self.maxima_indices)
+        tables.write_xy(file_path, self.x_data, self.y_data, file_format, lines)
+        self.statusBar().showMessage("Saved: " + file_path, 8000)
 
     def restart(self):
         """Go back to the starting state: no data, only the mode and "Load Data" available."""
+        if self.next_step is not None:  # only when a recording is open
+            if self.chosen_force_mode:
+                self.radio_f.setChecked(True)
+            else:
+                self.radio_d.setChecked(True)
+
         self.x_data = np.array([])
         self.y_data = np.array([])
         self.minima_indices = detection.empty_indices()
         self.maxima_indices = detection.empty_indices()
-        self.raw_y_data = np.array([])  # forget the original signal too
+        self.loaded_state = None  # forget the original signal too
         self.history.clear()  # no recording: nothing left to undo
         self.redo_list.clear()  # ... or to redo
         self.next_step = None
+        self.done_steps.clear()  # no recording: no finished steps
+        self.update_log()
+        self.file_name = ""
+        self.info_label.setText("No recording loaded")
         self.load_data_button.setEnabled(True)
         self.savgol_button.setDisabled(True)
         self.radio_f.setEnabled(True)
@@ -479,6 +571,7 @@ class MainWindow(QMainWindow):
             "next_step": self.next_step,
             "force_mode": self.radio_f.isChecked(),  # True = Force, False = Deflection
             "filter_available": self.savgol_button.isEnabled(),  # can the filter still be used?
+            "done_steps": self.done_steps.copy(),  # the lines of the processing log
         }
 
     def save_state(self, state):
@@ -493,6 +586,8 @@ class MainWindow(QMainWindow):
         self.minima_indices = state["minima"]
         self.maxima_indices = state["maxima"]
         self.next_step = state["next_step"]
+        self.done_steps = state["done_steps"].copy()  # a copy, so new steps don't change the photograph
+        self.update_log()
 
         # the mode (selecting one radio button unselects the other)
         if state["force_mode"]:
@@ -507,6 +602,7 @@ class MainWindow(QMainWindow):
         # the plot: draw the points only if there are any
         has_extrema = self.minima_indices.size > 0
         self.plot_data(show_extrema=has_extrema)
+        self.show_baseline_preview()  # Undo can bring us back to the background step
 
     def undo(self):
         """Go back by one finished step."""
@@ -515,6 +611,7 @@ class MainWindow(QMainWindow):
         self.redo_list.append(self.get_state())  # photograph of "now", so Redo can come back here
         last_state = self.history.pop()  # pop() removes the last item and returns it
         self.restore_state(last_state)
+        self.statusBar().showMessage("Last step undone", 8000)  # 8000 ms = 8 seconds
 
     def redo(self):
         """Go forward again by one undone step."""
@@ -523,31 +620,13 @@ class MainWindow(QMainWindow):
         self.history.append(self.get_state())  # photograph of "now", so Undo can come back here
         next_state = self.redo_list.pop()
         self.restore_state(next_state)
+        self.statusBar().showMessage("Step done again", 8000)
 
     def reset_processing(self):
         """Go back to the signal as it was just after loading."""
-        # the original signal; we take a copy again, so the raw data itself always stays untouched
-        self.y_data = self.raw_y_data.copy()
-
-        # the extrema belong to the processed signal, so remove them
-        self.minima_indices = detection.empty_indices()
-        self.maxima_indices = detection.empty_indices()
-
-        # the mode that was chosen before loading
-        if self.raw_force_mode:
-            self.radio_f.setChecked(True)
-        else:
-            self.radio_d.setChecked(True)
-
-        # start again from the first step, with nothing to undo or redo
-        self.history.clear()
-        self.redo_list.clear()
-        self.next_step = NORMALISE
-        self.savgol_button.setEnabled(True)
-        self.update_step_buttons()
-
-        # draw the original signal without points
-        self.plot_data()
+        self.history.clear()  # nothing to undo
+        self.redo_list.clear()  # ... or to redo
+        self.restore_state(self.loaded_state)
 
     def build_menu_bar(self):
         """Create the menus File, Process and Help."""
@@ -556,6 +635,8 @@ class MainWindow(QMainWindow):
         # self. keeps the action, so the tool bar can use it too
         self.load_action = self.make_action("Load data...", self.load_data_button, "Ctrl+O")
         file_menu.addAction(self.load_action)
+        self.recent_menu = file_menu.addMenu("Open recent")  # a menu inside a menu
+        self.update_recent_menu()
         file_menu.addAction(self.make_action("Restart", self.restart_button))
         file_menu.addSeparator()  # a thin line between groups of items
         file_menu.addAction(self.make_action("Export data as txt...", self.export_as_txt_button))
@@ -574,7 +655,7 @@ class MainWindow(QMainWindow):
         self.baseline_action = self.make_action("Remove background", self.baseline_button)
         self.extrema_action = self.make_action("Find extrema", self.extrema_button)
         self.calibrate_action = self.make_action("Calibrate...", self.calibrate_button)
-        self.savgol_action = self.make_action("Savitzky–Golay filter...", self.savgol_button)
+        self.savgol_action = self.make_action("Savitzky–Golay filter", self.savgol_button)
         self.undo_action = self.make_action("Undo", self.undo_button, "Ctrl+Z")
         self.redo_action = self.make_action("Redo", self.redo_button, "Ctrl+Y")
         self.reset_action = self.make_action("Reset processing", self.reset_button)
@@ -624,6 +705,7 @@ class MainWindow(QMainWindow):
         """Give every menu item the same state (active or grey) as its button."""
         for action, button in self.linked_actions:
             action.setEnabled(button.isEnabled())
+        self.recent_menu.setEnabled(self.load_data_button.isEnabled() and not self.recent_menu.isEmpty())
 
     def show_about(self):
         """Show who made the program and what it is for."""
@@ -635,3 +717,41 @@ class MainWindow(QMainWindow):
             "Jagiellonian University, Kraków"
         )
         QMessageBox.about(self, "About CardioMyoLyser", message)
+
+    def dragEnterEvent(self, event):
+        """Qt calls this when something is dragged over the window: accept it only if it is a file."""
+        if event.mimeData().hasUrls():  # a dragged file comes as an address (URL)
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        """Qt calls this when the file is dropped: open it."""
+        file_path = event.mimeData().urls()[0].toLocalFile()  # [0]: if there are more files, take the first
+        # open it a moment later, when the drop is finished; an error window would freeze the file manager
+        QTimer.singleShot(0, lambda: self.open_file(file_path))
+
+    def get_recent_files(self):
+        """Return the list of the last opened files, the newest first."""
+        # [] is the answer when nothing was saved yet; type=list: we always get a list
+        return self.settings.value("recent_files", [], type=list)
+
+    def add_recent_file(self, file_path):
+        """Put a file at the top of the list of recent files."""
+        file_path = os.path.abspath(file_path)  # the full path, with all folders
+        files = self.get_recent_files()
+        if file_path in files:  # already in the list: take it out, so it isn't there twice
+            files.remove(file_path)
+        files.insert(0, file_path)  # 0 = the first place
+        self.settings.setValue("recent_files", files[:8])  # keep only the first 8
+        self.update_recent_menu()
+
+    def update_recent_menu(self):
+        """Fill the menu "Open recent" again."""
+        self.recent_menu.clear()
+        for file_path in self.get_recent_files():
+            if not os.path.exists(file_path):  # the file was deleted or moved: leave it out
+                continue
+            action = QAction(os.path.basename(file_path), self.recent_menu)
+            action.setStatusTip(file_path)  # the full path appears in the status bar
+            # path=file_path saves the path of THIS file; without it, every item would open the last one
+            action.triggered.connect(lambda checked, path=file_path: self.open_file(path))
+            self.recent_menu.addAction(action)

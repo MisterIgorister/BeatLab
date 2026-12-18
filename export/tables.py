@@ -2,9 +2,11 @@
 import csv
 
 
-def write_xy(file_path, x, y, file_format):
-    """Two columns, time and signal, as "txt" (separated by spaces) or "csv"."""
-    with open(file=file_path, mode="w", newline="") as file:
+def write_xy(file_path, x, y, file_format, info_lines=()):
+    """Two columns, time and signal, as "txt" (separated by spaces) or "csv"; info_lines go above them."""
+    with open(file=file_path, mode="w", newline="", encoding="utf-8") as file:
+        for line in info_lines:  # without info_lines this loop does nothing
+            file.write(line + "\n")
         if file_format == "txt":
             file.write("x   y\n")
             for xi, yi in zip(x, y):
