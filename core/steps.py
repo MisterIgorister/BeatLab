@@ -69,3 +69,12 @@ def read_info(lines, number_of_points):
     if max(info["minima"] + info["maxima"], default=0) >= number_of_points:
         raise ValueError("The minima and maxima in the file don't fit its signal.")
     return info
+
+def steps_rows(file_name, mode, steps):
+    """The rows of the Excel sheet "Steps": the file, the mode and one row for every finished step."""
+    rows = [["Property", "Value"],  # the titles
+            ["File", file_name],
+            ["Mode", mode]]
+    for number, step in enumerate(steps, start=1):
+        rows.append([f"Step {number}", step_text(step)])
+    return rows

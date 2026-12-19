@@ -15,7 +15,8 @@ from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as Navigation
 from core import detection, file_io, preprocessing, steps
 from export import tables
 from gui.analysis_window import AnalysisWindow
-from gui.dialogs import show_error
+from export import excel, tables
+from gui.dialogs import ask_excel_path, show_error
 from gui.plot_canvas import PlotCanvas
 
 NORMALISE = "normalise"
@@ -80,6 +81,7 @@ class MainWindow(QMainWindow):
         self.analyse_data_button = QPushButton("Analyse Data", self)
         self.export_as_txt_button = QPushButton("Export data as txt", self)
         self.export_as_csv_button = QPushButton("Export data as csv", self)
+        self.export_excel_button = QPushButton("Export data as Excel", self)
         # ---- settings
         self.order_spin = QSpinBox(self)
         self.order_spin.setRange(0, 20)  # the smallest and the largest order
@@ -141,6 +143,7 @@ class MainWindow(QMainWindow):
         self.savgol_button.setDisabled(True)
         self.export_as_txt_button.setDisabled(True)
         self.export_as_csv_button.setDisabled(True)
+        self.export_excel_button.setDisabled(True)
         self.update_step_buttons()  # last: the menus copy the final state of the buttons
 
         self.canvas.draw_template()
@@ -157,6 +160,7 @@ class MainWindow(QMainWindow):
         self.analyse_data_button.clicked.connect(self.analyse_data)
         self.export_as_txt_button.clicked.connect(lambda: self.export_data("txt"))
         self.export_as_csv_button.clicked.connect(lambda: self.export_data("csv"))
+        self.export_excel_button.clicked.connect(self.export_excel)
         self.undo_button.clicked.connect(self.undo)
         self.redo_button.clicked.connect(self.redo)
         self.reset_button.clicked.connect(self.reset_processing)
@@ -182,7 +186,7 @@ class MainWindow(QMainWindow):
         panel_layout.addWidget(self.make_group("Results", [
             self.analyse_data_button]))
         panel_layout.addWidget(self.make_group("Export", [
-            self.export_as_txt_button, self.export_as_csv_button]))
+            self.export_as_txt_button, self.export_as_csv_button, self.export_excel_button]))
         panel_layout.addStretch(1)                  # empty space at the bottom, so the groups stay at the top
 
         scroll = QScrollArea()
@@ -359,6 +363,7 @@ class MainWindow(QMainWindow):
         self.load_data_button.setDisabled(True)
         self.export_as_txt_button.setEnabled(True)
         self.export_as_csv_button.setEnabled(True)
+        self.export_excel_button.setEnabled(True)
         # the filter can be used only once, and only before the extrema are found
         step_names = [name for name, values in self.done_steps]
         filter_used = "Savitzky-Golay filter" in step_names
@@ -512,6 +517,8 @@ class MainWindow(QMainWindow):
             maxima_indices=self.maxima_indices,
             minima_indices=self.minima_indices,
             unit=unit_of(self.radio_f.isChecked()),
+            file_name=self.file_name,
+            steps_rows=self.get_steps_rows(),
         )
         self.analysis_window.show()
         # when the analysis window closes, "Analyse Data" can be pressed again
@@ -528,6 +535,29 @@ class MainWindow(QMainWindow):
         lines = steps.info_lines(self.file_name, mode, self.next_step, self.done_steps,
                                  self.minima_indices, self.maxima_indices)
         tables.write_xy(file_path, self.x_data, self.y_data, file_format, lines)
+        self.statusBar().showMessage("Saved: " + file_path, 8000)
+
+    def get_steps_rows(self):
+        """Return the rows of the Excel sheet "Steps" for the current recording."""
+        mode = "Force" if self.radio_f.isChecked() else "Deflection"
+        return steps.steps_rows(self.file_name, mode, self.done_steps)
+
+    def export_excel(self):
+        """Save the current signal as an Excel file; the second sheet shows the finished steps."""
+        file_path = ask_excel_path(self, self.file_name, "_signal")
+        if not file_path:  # the user pressed Cancel
+            return
+
+        signal_title = "Force [nN]" if self.radio_f.isChecked() else "Deflection [nm]"
+        signal_rows = [["Time [s]", signal_title]]  # the first row: the titles
+        for x, y in zip(self.x_data, self.y_data):  # zip gives one time and its signal value together
+            signal_rows.append([x, y])
+
+        try:
+            excel.write_excel(file_path, [("Signal", signal_rows), ("Steps", self.get_steps_rows())])
+        except OSError as error:  # for example: the file is open in Excel, or the folder is read-only
+            self.show_error(f"The file could not be saved: {error}")
+            return
         self.statusBar().showMessage("Saved: " + file_path, 8000)
 
     def restart(self):
@@ -556,6 +586,7 @@ class MainWindow(QMainWindow):
         self.radio_d.setEnabled(True)
         self.export_as_csv_button.setDisabled(True)
         self.export_as_txt_button.setDisabled(True)
+        self.export_excel_button.setDisabled(True)
         self.update_step_buttons()
         self.canvas.axis.clear()
         self.canvas.draw_template()
@@ -641,6 +672,7 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()  # a thin line between groups of items
         file_menu.addAction(self.make_action("Export data as txt...", self.export_as_txt_button))
         file_menu.addAction(self.make_action("Export data as csv...", self.export_as_csv_button))
+        file_menu.addAction(self.make_action("Export data as Excel...", self.export_excel_button))
         file_menu.addSeparator()
         quit_action = QAction("Quit", self)
         quit_action.setShortcut("Ctrl+Q")
