@@ -1,4 +1,7 @@
-"""Reading recordings from text files. No Qt: can be used and tested without any window."""
+"""Reading recordings from text and Excel files. No Qt: can be used and tested without any window."""
+from zipfile import BadZipFile
+
+from openpyxl import load_workbook
 
 
 def split_line(line):
@@ -23,6 +26,9 @@ def read_recording(file_path):
     Returns three lists: times, signal values and the lines that start with "#".
     Raises ValueError with a message for the user when the file cannot be used.
     """
+    if file_path.lower().endswith(".xlsx"):  # an Excel file has its own reader
+        return read_excel(file_path)
+
     try:
         # errors="replace": a strange letter in the header (for example µ) doesn't stop the reading
         with open(file_path, "r", encoding="utf-8-sig", errors="replace") as file:
@@ -52,4 +58,47 @@ def read_recording(file_path):
 
     if len(x_values) < 3:
         raise ValueError("No data found. The file needs two columns with numbers: time and signal.")
+    return x_values, y_values, info_lines
+
+
+def read_excel(file_path):
+    """Read an Excel file with time [s] and signal in its first two columns.
+
+    Returns the same three lists as read_recording and raises the same kind of errors.
+    """
+    try:
+        # data_only=True: for a cell with a formula we get its result, not the formula
+        workbook = load_workbook(file_path, data_only=True)
+    except (OSError, BadZipFile, KeyError) as error:  # BadZipFile, KeyError: it isn't a real Excel file
+        raise ValueError(f"The Excel file could not be read: {error}")
+
+    if "Per contraction" in workbook.sheetnames:  # saved from the analysis window
+        raise ValueError("This file has the results of an analysis, not a signal. "
+                         "Open the file saved with \"Export data as Excel\".")
+
+    x_values = []
+    y_values = []
+    sheet = workbook.worksheets[0]  # the first sheet
+    # values_only=True: we get the numbers themselves, not the cells with their colours and fonts
+    for row_number, row in enumerate(sheet.iter_rows(values_only=True), start=1):
+        if len(row) < 2 or row[0] is None or row[1] is None:  # None = an empty cell
+            continue
+        try:
+            x = to_number(str(row[0]))  # str(): a cell can hold a number or a text like "0,25"
+            y = to_number(str(row[1]))
+        except ValueError:
+            if len(x_values) == 0:  # no numbers yet, so this is still the header: skip it
+                continue
+            raise ValueError(f"Row {row_number} of the Excel file can't be read.")
+        x_values.append(x)
+        y_values.append(y)
+
+    if len(x_values) < 3:
+        raise ValueError("No data found. The first sheet needs two columns with numbers: time and signal.")
+
+    # our own files have a sheet with the same "#" lines as the txt and csv files
+    info_lines = []
+    if "Program data" in workbook.sheetnames:
+        for row in workbook["Program data"].iter_rows(values_only=True):
+            info_lines.append(str(row[0]))
     return x_values, y_values, info_lines

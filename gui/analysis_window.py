@@ -3,6 +3,8 @@
 The window only shows results; they are calculated in core/metrics.py and written to files by export/tables.py
 and export/excel.py.
 """
+import os
+
 from PyQt5.QtCore import QSize, Qt, pyqtSignal
 from PyQt5.QtWidgets import (QFileDialog, QHBoxLayout, QLabel, QMessageBox, QPushButton, QTableWidget,
                              QTableWidgetItem, QVBoxLayout, QWidget)
@@ -49,6 +51,7 @@ class AnalysisWindow(QWidget):
         self.toolbar = NavigationToolbar(self.canvas, self)
         self.export_peak_txt = QPushButton("Export data as txt", self)
         self.export_peak_csv = QPushButton("Export data as csv", self)
+        self.export_peak_excel = QPushButton("Export data as Excel", self)
 
         self.x_data = x_data.copy()
         self.y_data = y_data.copy()
@@ -98,6 +101,7 @@ class AnalysisWindow(QWidget):
         hbox_prev_next.addWidget(self.next_button)
         hbox_export_graph.addWidget(self.export_peak_txt)
         hbox_export_graph.addWidget(self.export_peak_csv)
+        hbox_export_graph.addWidget(self.export_peak_excel)
 
         vbox.addWidget(self.freq_label)
         vbox.addLayout(hbox_top)
@@ -129,6 +133,7 @@ class AnalysisWindow(QWidget):
         self.prev_button.clicked.connect(self.prev_clicked)
         self.export_peak_txt.clicked.connect(lambda: self.export_beat("txt"))
         self.export_peak_csv.clicked.connect(lambda: self.export_beat("csv"))
+        self.export_peak_excel.clicked.connect(self.export_beat_excel)
 
     def show_table(self, headers, row_labels, rows):
         """Put a table of numbers (rounded to 5 decimals) into the table widget."""
@@ -155,15 +160,25 @@ class AnalysisWindow(QWidget):
             self.stats_button.setDisabled(True)
             self.curr_table = "stats"
 
-    def ask_save_path(self, file_format):
-        """Ask where to save a "txt" or "csv" file; returns the path, or "" if the user pressed Cancel."""
+    def ask_save_path(self, file_format, ending):
+        """Ask where to save a "txt" or "csv" file; returns the path, or "" if the user pressed Cancel.
+
+        ending  what comes after the name of the recording in the suggested name, for example "_beat_2".
+        """
+        # splitext cuts off the old extension: "Ms.407.txt" -> "Ms.407"; then we add our own ending
+        suggested_name = os.path.splitext(self.file_name)[0] + ending + "." + file_format
         file_filter = "Text Files (*.txt)" if file_format == "txt" else "CSV Files (*.csv)"
-        file_path, _ = QFileDialog.getSaveFileName(self, "Save file", "", file_filter)
+        file_path, _ = QFileDialog.getSaveFileName(self, "Save file", suggested_name, file_filter)
         return file_path
 
     def export_table(self, file_format):
         """Save the table that is shown now ("contractions" or "stats") as "txt" or "csv"."""
-        file_path = self.ask_save_path(file_format)
+        # two different tables need two different names, so one file doesn't replace the other
+        if self.curr_table == "contractions":
+            ending = "_results_table_beats"
+        else:
+            ending = "_results_table_statistics"
+        file_path = self.ask_save_path(file_format, ending)
         if not file_path:
             return
         if self.curr_table == "contractions":
@@ -176,7 +191,7 @@ class AnalysisWindow(QWidget):
 
     def export_excel(self):
         """Save both tables and the finished steps as one Excel file with three sheets."""
-        file_path = ask_excel_path(self, self.file_name, "_results")
+        file_path = ask_excel_path(self, self.file_name, "_results_table")
         if not file_path:  # the user pressed Cancel
             return
 
@@ -200,11 +215,28 @@ class AnalysisWindow(QWidget):
 
     def export_beat(self, file_format):
         """Save the beat shown in the plot (time, signal) as "txt" or "csv"."""
-        file_path = self.ask_save_path(file_format)
+        file_path = self.ask_save_path(file_format, f"_beat_{self.curr_peak}")
         if not file_path:            # the user pressed Cancel
             return
         indices = metrics.beat_range(self.minima_indices, self.curr_peak)
         tables.write_xy(file_path, self.x_data[indices], self.y_data[indices], file_format)
+
+    def export_beat_excel(self):
+        """Save the beat shown in the plot as an Excel file; the second sheet shows the finished steps."""
+        file_path = ask_excel_path(self, self.file_name, f"_beat_{self.curr_peak}")
+        if not file_path:  # the user pressed Cancel
+            return
+
+        signal_title = "Force [nN]" if self.unit == "nN" else "Deflection [nm]"
+        beat_rows = [["Time [s]", signal_title]]  # the first row: the titles
+        indices = metrics.beat_range(self.minima_indices, self.curr_peak)  # the points of this beat only
+        for x, y in zip(self.x_data[indices], self.y_data[indices]):
+            beat_rows.append([x, y])
+
+        try:
+            excel.write_excel(file_path, [(f"Beat {self.curr_peak}", beat_rows), ("Steps", self.steps_rows)])
+        except OSError as error:  # for example: the file is open in Excel, or the folder is read-only
+            show_error(f"The file could not be saved: {error}", self)
 
     def closeEvent(self, event):
         """Ask before closing; tell the main window when the window really closes."""

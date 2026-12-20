@@ -1,4 +1,4 @@
-"""MainWindow: choose the mode, load a recording, process it step by step and open the analysis.
+"""MainWindow: load a recording, choose its mode, process it step by step and open the analysis.
 
 The window only asks the user for values and shows results; the calculations are in core/, the file writing in
 export/.
@@ -6,18 +6,22 @@ export/.
 import os
 
 import numpy as np
+import qtawesome as qta
+from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import (QAction, QDockWidget, QDoubleSpinBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
                              QMainWindow, QMessageBox, QPushButton, QRadioButton, QSpinBox, QVBoxLayout, QWidget,
                              QGroupBox, QScrollArea, QListWidget)
-from PyQt5.QtCore import QSettings, Qt, QTimer
+from PyQt5.QtCore import QSettings, QSize, Qt, QTimer
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 
 from core import detection, file_io, preprocessing, steps
-from export import tables
-from gui.analysis_window import AnalysisWindow
 from export import excel, tables
-from gui.dialogs import ask_excel_path, show_error
+from gui.analysis_window import AnalysisWindow
+from gui.dialogs import ask_excel_path, ask_mode, show_error
 from gui.plot_canvas import PlotCanvas
+
+# the folder gui/icons; __file__ is the path of this file
+ICONS_FOLDER = os.path.join(os.path.dirname(__file__), "icons")
 
 NORMALISE = "normalise"
 BASELINE = "baseline"
@@ -32,7 +36,7 @@ def unit_of(force_mode):
 
 
 class MainWindow(QMainWindow):
-    """The main window: choose the mode, load a recording, process it step by step and open the analysis."""
+    """The main window: load a recording, choose its mode, process it step by step and open the analysis."""
 
     def __init__(self):
         """Create the data containers and all widgets, then build the layout in init_ui()."""
@@ -53,7 +57,6 @@ class MainWindow(QMainWindow):
 
         self.next_step = None
         self.file_name = ""  # the name of the loaded file
-        self.chosen_force_mode = False  # the mode the user chose before loading: True = Force
         # the two names say where the settings are kept: organisation and program
         self.settings = QSettings("BeatLab", "CardioMyoLyser")
         self.done_steps = []  # the finished steps, each one is a pair (name, values)
@@ -152,6 +155,9 @@ class MainWindow(QMainWindow):
         self.load_data_button.clicked.connect(self.load_data)
         self.data_format_button.clicked.connect(self.show_data_format)
         self.restart_button.clicked.connect(self.restart)
+        # "clicked" comes only from the user; setChecked() in our code doesn't send it
+        self.radio_d.clicked.connect(self.change_mode)
+        self.radio_f.clicked.connect(self.change_mode)
         self.normalise_button.clicked.connect(self.normalise_to_zero)
         self.baseline_button.clicked.connect(self.remove_background)
         self.extrema_button.clicked.connect(self.find_extrema)
@@ -178,8 +184,6 @@ class MainWindow(QMainWindow):
         panel_layout = QVBoxLayout(panel)
         panel_layout.addWidget(self.make_group("File", [
             self.load_data_button, self.data_format_button, self.restart_button]))
-        panel_layout.addWidget(self.make_group("Mode", [
-            self.radio_d, self.radio_f]))
         panel_layout.addWidget(self.make_group("Processing", [
             self.normalise_button, self.baseline_button, self.extrema_button, self.calibrate_button,
             self.savgol_button, self.undo_button, self.redo_button, self.reset_button]))
@@ -200,6 +204,8 @@ class MainWindow(QMainWindow):
         """Create the panel on the right with the settings of the processing steps."""
         panel = QWidget()
         panel_layout = QVBoxLayout(panel)
+        panel_layout.addWidget(self.make_group("Mode", [
+            self.radio_d, self.radio_f]))
         # a frame with the title "Background": a text and the number box under it
         panel_layout.addWidget(self.make_group("Background", [
             QLabel("Polynomial order"), self.order_spin]))
@@ -269,6 +275,10 @@ class MainWindow(QMainWindow):
         self.suggest_button.setEnabled(self.next_step == EXTREMA)
         self.calibrate_button.setEnabled(self.next_step == CALIBRATE)
         self.analyse_data_button.setEnabled(self.next_step == ANALYSE)
+        # the mode can be changed only when a recording is open and no step was done yet
+        mode_can_change = self.next_step is not None and len(self.done_steps) == 0
+        self.radio_d.setEnabled(mode_can_change)
+        self.radio_f.setEnabled(mode_can_change)
         self.undo_button.setEnabled(len(self.history) > 0)
         self.redo_button.setEnabled(len(self.redo_list) > 0)
         # next_step is None only when no file is loaded, and then there is nothing to reset
@@ -313,10 +323,7 @@ class MainWindow(QMainWindow):
 
     def load_data(self):
         """Ask for a file and open it."""
-        if not (self.radio_d.isChecked() or self.radio_f.isChecked()):
-            self.show_error("Select mode first")
-            return
-        file_path, _ = QFileDialog.getOpenFileName(self, "Open Data File", "", "Data Files (*.txt *.csv)")
+        file_path, _ = QFileDialog.getOpenFileName(self, "Open Data File", "", "Data Files (*.txt *.csv *.xlsx)")
         if file_path:  # empty when the user pressed Cancel
             self.open_file(file_path)
 
@@ -326,9 +333,6 @@ class MainWindow(QMainWindow):
         if self.next_step is not None:
             self.show_error("A recording is already open. Click Restart first.")
             return
-        if not (self.radio_d.isChecked() or self.radio_f.isChecked()):
-            self.show_error("Select mode first")
-            return
 
         try:
             x_values, y_values, lines = file_io.read_recording(file_path)
@@ -336,6 +340,17 @@ class MainWindow(QMainWindow):
         except ValueError as error:
             self.show_error(str(error))
             return
+
+        # the mode: an exported file knows its own, for a raw recording we ask the user
+        mode = info["mode"]
+        if mode not in ("Deflection", "Force"):
+            mode = ask_mode(self)
+        if not mode:  # the user pressed Cancel: nothing was opened
+            return
+        if mode == "Force":  # selecting one radio button unselects the other
+            self.radio_f.setChecked(True)
+        else:
+            self.radio_d.setChecked(True)
 
         # the data
         self.x_data = np.array(x_values, dtype=float)
@@ -345,21 +360,12 @@ class MainWindow(QMainWindow):
         self.next_step = info["next step"]
         self.done_steps = info["steps"]
 
-        # the mode: an exported file knows its own; for an ordinary recording the user's choice stays
-        self.chosen_force_mode = self.radio_f.isChecked()  # remember the choice; Restart brings it back
-        if info["mode"] == "Force":
-            self.radio_f.setChecked(True)
-        elif info["mode"] == "Deflection":
-            self.radio_d.setChecked(True)
-
         # the names: an exported file remembers the name of the original recording
         opened_name = os.path.basename(file_path)  # only the name, without the folders
         self.file_name = info["file"] or opened_name  # "or": if the first one is empty, take the second
         self.info_label.setText(f"{opened_name}  |  {len(self.x_data)} points")
 
         # the buttons
-        self.radio_f.setDisabled(True)
-        self.radio_d.setDisabled(True)
         self.load_data_button.setDisabled(True)
         self.export_as_txt_button.setEnabled(True)
         self.export_as_csv_button.setEnabled(True)
@@ -373,11 +379,18 @@ class MainWindow(QMainWindow):
         self.loaded_state = self.get_state()  # photograph of the recording just after loading
         self.reset_processing()  # shows this photograph: plot, log and buttons
 
+    def change_mode(self):
+        """The user clicked the other mode in Settings (possible only before the first step)."""
+        self.loaded_state = self.get_state()  # Reset processing should keep the new mode
+        self.redo_list.clear()  # the undone steps were made in the old mode
+        self.plot_data()  # the label of the axis changes: nm or nN
+        self.update_step_buttons()  # Redo goes grey
+
     def show_data_format(self):
         """Explain in a message box which file format the program expects."""
         message = (
             "Expected Data Format:\n\n"
-            "1. A text file (.txt or .csv) with one point per line.\n"
+            "1. A text file (.txt or .csv) with one point per line, or the first sheet of an Excel file (.xlsx).\n"
             "2. The first column is the time in seconds, the second one is the signal (nm or nN).\n"
             "3. The columns can be separated by spaces, tabs, commas or semicolons.\n"
             "4. Decimal commas (0,25) are fine, but not in columns separated by commas.\n"
@@ -527,15 +540,19 @@ class MainWindow(QMainWindow):
     def export_data(self, file_format):
         """Save the current signal as two columns ("txt" or "csv"), with the finished steps above them."""
         file_filter = "Text Files (*.txt)" if file_format == "txt" else "CSV Files (*.csv)"
-        file_path, _ = QFileDialog.getSaveFileName(self, "Save file", "", file_filter)
+        # splitext cuts off the old extension: "Ms.407.txt" -> "Ms.407"; then we add our own ending
+        suggested_name = os.path.splitext(self.file_name)[0] + "_processed." + file_format
+        file_path, _ = QFileDialog.getSaveFileName(self, "Save file", suggested_name, file_filter)
         if not file_path:            # the user pressed Cancel: not an error
             return
-        mode = "Force" if self.radio_f.isChecked() else "Deflection"
-        # the lines with "#" at the top of the file: mode, next step, finished steps, extrema
-        lines = steps.info_lines(self.file_name, mode, self.next_step, self.done_steps,
-                                 self.minima_indices, self.maxima_indices)
-        tables.write_xy(file_path, self.x_data, self.y_data, file_format, lines)
+        tables.write_xy(file_path, self.x_data, self.y_data, file_format, self.get_info_lines())
         self.statusBar().showMessage("Saved: " + file_path, 8000)
+
+    def get_info_lines(self):
+        """Return the lines with "#" for an exported file: mode, next step, finished steps, extrema."""
+        mode = "Force" if self.radio_f.isChecked() else "Deflection"
+        return steps.info_lines(self.file_name, mode, self.next_step, self.done_steps,
+                                self.minima_indices, self.maxima_indices)
 
     def get_steps_rows(self):
         """Return the rows of the Excel sheet "Steps" for the current recording."""
@@ -543,8 +560,8 @@ class MainWindow(QMainWindow):
         return steps.steps_rows(self.file_name, mode, self.done_steps)
 
     def export_excel(self):
-        """Save the current signal as an Excel file; the second sheet shows the finished steps."""
-        file_path = ask_excel_path(self, self.file_name, "_signal")
+        """Save the signal as an Excel file, with the finished steps; the program can open it again."""
+        file_path = ask_excel_path(self, self.file_name, "_processed")
         if not file_path:  # the user pressed Cancel
             return
 
@@ -553,21 +570,19 @@ class MainWindow(QMainWindow):
         for x, y in zip(self.x_data, self.y_data):  # zip gives one time and its signal value together
             signal_rows.append([x, y])
 
+        # the sheet "Steps" is for people, "Program data" is for the program: one line in every row
+        program_rows = [[line] for line in self.get_info_lines()]
+
         try:
-            excel.write_excel(file_path, [("Signal", signal_rows), ("Steps", self.get_steps_rows())])
+            excel.write_excel(file_path, [("Signal", signal_rows), ("Steps", self.get_steps_rows()),
+                                          ("Program data", program_rows)])
         except OSError as error:  # for example: the file is open in Excel, or the folder is read-only
             self.show_error(f"The file could not be saved: {error}")
             return
         self.statusBar().showMessage("Saved: " + file_path, 8000)
 
     def restart(self):
-        """Go back to the starting state: no data, only the mode and "Load Data" available."""
-        if self.next_step is not None:  # only when a recording is open
-            if self.chosen_force_mode:
-                self.radio_f.setChecked(True)
-            else:
-                self.radio_d.setChecked(True)
-
+        """Go back to the starting state: no data, only "Load Data" available."""
         self.x_data = np.array([])
         self.y_data = np.array([])
         self.minima_indices = detection.empty_indices()
@@ -582,8 +597,6 @@ class MainWindow(QMainWindow):
         self.info_label.setText("No recording loaded")
         self.load_data_button.setEnabled(True)
         self.savgol_button.setDisabled(True)
-        self.radio_f.setEnabled(True)
-        self.radio_d.setEnabled(True)
         self.export_as_csv_button.setDisabled(True)
         self.export_as_txt_button.setDisabled(True)
         self.export_excel_button.setDisabled(True)
@@ -714,10 +727,47 @@ class MainWindow(QMainWindow):
         about_action.triggered.connect(self.show_about)
         help_menu.addAction(about_action)
 
+    def set_icon(self, action, icon_name, color, tip):
+        """Give an action its icon and the text that appears when the mouse stops over it."""
+        if icon_name.endswith(".svg"):  # our own icon: it has its colours inside
+            icon = QIcon(os.path.join(ICONS_FOLDER, icon_name))
+        else:  # an icon from QtAwesome; color_disabled: its colour when the action is grey
+            icon = qta.icon(icon_name, color=color, color_disabled="#c0c0c0")
+        action.setIcon(icon)
+        shortcut = action.shortcut().toString()  # for example "Ctrl+Z", or "" when there is none
+        if shortcut:
+            tip = f"{tip} ({shortcut})"
+        action.setToolTip(tip)
+
+    def set_icons(self):
+        """Choose the icon, its colour and its description for every action of the tool bar."""
+        blue = "#1f6fb2"
+        gray = "#444444"
+        green = "#2e8b57"
+        self.set_icon(self.load_action, "mdi6.folder-open", blue, "Load data: open a recording")
+        self.set_icon(self.normalise_action, "normalise.svg", None,
+                      "Normalise to zero: move the signal down, so its lowest point is 0")
+        self.set_icon(self.baseline_action, "background.svg", None,
+                      "Remove background: subtract the dashed line from the signal")
+        self.set_icon(self.extrema_action, "extrema.svg", None,
+                      "Find extrema: mark the minima and maxima of the contractions")
+        self.set_icon(self.calibrate_action, "calibrate.svg", None,
+                      "Calibrate: turn deflection [nm] into force [nN]")
+        self.set_icon(self.savgol_action, "smooth.svg", None,
+                      "Savitzky–Golay filter: make the signal smoother")
+        self.set_icon(self.undo_action, "mdi6.undo", gray, "Undo the last step")
+        self.set_icon(self.redo_action, "mdi6.redo", gray, "Redo the undone step")
+        self.set_icon(self.reset_action, "mdi6.restore", gray,
+                      "Reset processing: go back to the signal as it was after loading")
+        self.set_icon(self.analyse_action, "mdi6.chart-box", green,
+                      "Analyse data: open the window with the results")
+
     def build_action_bar(self):
         """Create the tool bar under the menus. It uses the same actions as the menus."""
         action_bar = self.addToolBar("Actions")  # addToolBar() exists in every QMainWindow
         action_bar.setMovable(False)  # the user can't drag it to another place
+        action_bar.setIconSize(QSize(32, 32))  # width and height of the icons in pixels
+        self.set_icons()
 
         action_bar.addAction(self.load_action)
         action_bar.addSeparator()  # a thin vertical line
