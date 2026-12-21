@@ -99,6 +99,19 @@ class MainWindow(QMainWindow):
         # small steps for small numbers, big steps for big numbers (100 -> 110, but 1.0 -> 1.1)
         self.prominence_spin.setStepType(QDoubleSpinBox.AdaptiveDecimalStepType)
         self.suggest_button = QPushButton("Suggest", self)
+        self.k_spin = QDoubleSpinBox(self)
+        self.k_spin.setDecimals(1)  # one digit after the decimal point: 3.0, 3.5 ...
+        self.k_spin.setRange(0.0, 20.0)
+        self.k_spin.setSingleStep(0.5)  # one click on the arrow: 3.0 -> 3.5
+        self.k_spin.setValue(3.0)  # the usual choice: 3 x the noise
+        # arrows or mouse wheel only, the same as in the background box (Ctrl+Z stays with our Undo)
+        self.k_spin.lineEdit().setReadOnly(True)
+        self.rest_spin = QDoubleSpinBox(self)
+        self.rest_spin.setDecimals(2)  # two digits after the decimal point: 0.30 s
+        self.rest_spin.setRange(0.00, 10.0)  # from 0.02 s (fast hearts) to 10 s
+        self.rest_spin.setSingleStep(0.05)  # one click on the arrow: 0.30 -> 0.35
+        self.rest_spin.setValue(detection.REST_TIME)  # 0.3 s at the start
+        self.rest_spin.lineEdit().setReadOnly(True)  # arrows or mouse wheel only, like k
         self.window_spin = QSpinBox(self)
         self.window_spin.setRange(3, 9999)
         self.window_spin.setSingleStep(2)  # one click on the arrow: 11 -> 13, so the number stays odd
@@ -177,6 +190,8 @@ class MainWindow(QMainWindow):
         self.window_spin.lineEdit().returnPressed.connect(self.setFocus)
         # a new order: draw the dashed line again
         self.order_spin.valueChanged.connect(self.show_baseline_preview)
+        self.k_spin.valueChanged.connect(self.redraw_onsets)
+        self.rest_spin.valueChanged.connect(self.redraw_onsets)
 
     def build_side_panel(self):
         """Put all groups of buttons under each other and return them inside a scroll area."""
@@ -211,6 +226,9 @@ class MainWindow(QMainWindow):
             QLabel("Polynomial order"), self.order_spin]))
         panel_layout.addWidget(self.make_group("Extrema", [
             QLabel("Prominence"), self.prominence_spin, self.suggest_button]))
+        panel_layout.addWidget(self.make_group("Beat onset", [
+            QLabel("Noise factor k"), self.k_spin,
+            QLabel("Rest window (s)"), self.rest_spin]))
         panel_layout.addWidget(self.make_group("Savitzky–Golay filter", [
             QLabel("Window length (points)"), self.window_spin,
             QLabel("Polynomial order"), self.filter_order_spin]))
@@ -286,7 +304,7 @@ class MainWindow(QMainWindow):
         self.update_actions()  # the menu items copy the state of the buttons
 
     def plot_data(self, show_extrema=False):
-        """Redraw the whole signal; with show_extrema=True also the found minima (blue) and maxima (green)."""
+        """Redraw the whole signal; with show_extrema=True also the minima (blue), maxima (green), onsets (orange) and ends (purple)."""
         self.canvas.axis.clear()
 
         y_label = ""
@@ -309,6 +327,13 @@ class MainWindow(QMainWindow):
                                   label="Minima")
             self.canvas.axis.plot(self.x_data[self.maxima_indices], self.y_data[self.maxima_indices], 'go',
                                   label="Maxima")
+            # onsets and ends only for complete beats; with wrong extrema find_beats would not work
+            if detection.extrema_are_valid(self.minima_indices, self.maxima_indices):
+                beats = self.get_beats()  # once, and use it for both markers
+                self.canvas.axis.plot(self.x_data[beats.onsets], self.y_data[beats.onsets], '^', color="orange",
+                                      label="Onsets")
+                self.canvas.axis.plot(self.x_data[beats.ends], self.y_data[beats.ends], 'v', color="purple",
+                                      label="Ends")
 
         self.canvas.axis.legend()
         self.canvas.draw()          # nothing appears on screen until draw() is called
@@ -466,6 +491,16 @@ class MainWindow(QMainWindow):
             self.next_step = CALIBRATE
         self.update_step_buttons()
 
+    def get_beats(self):
+        """The beats of the current signal, with their onsets found with k and the rest window from Settings."""
+        return detection.find_beats(self.x_data, self.y_data, self.minima_indices, self.maxima_indices,
+                                    self.k_spin.value(), self.rest_spin.value())
+
+    def redraw_onsets(self):
+        """k or the rest window has changed: draw the onsets again, but only when the extrema were already found."""
+        if self.maxima_indices.size > 0:
+            self.plot_data(show_extrema=True)
+
     def suggest_prominence(self):
         """Put a suggested prominence into the box; the user can still change it."""
         self.prominence_spin.setValue(detection.suggest_prominence(self.y_data))
@@ -521,14 +556,13 @@ class MainWindow(QMainWindow):
         self.show_baseline_preview()  # the signal has changed, so its background has too
 
     def analyse_data(self):
-        """Open the analysis window for the current signal and extrema."""
+        """Open the analysis window for the current signal and beats."""
         self.analyse_data_button.setDisabled(True)
         self.update_actions()  # "Analyse data" in the menu goes grey too
         self.analysis_window = AnalysisWindow(
             x_data=self.x_data,
             y_data=self.y_data,
-            maxima_indices=self.maxima_indices,
-            minima_indices=self.minima_indices,
+            beats=self.get_beats(),
             unit=unit_of(self.radio_f.isChecked()),
             file_name=self.file_name,
             steps_rows=self.get_steps_rows(),

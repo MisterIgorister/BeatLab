@@ -19,12 +19,12 @@ from gui.plot_canvas import PlotCanvas
 class AnalysisWindow(QWidget):
     """Results of one recording: metrics of every beat, a statistics summary and a viewer for single beats.
 
-    Beat i goes from minimum i to minimum i+1, with maximum i in between.
+    Beat i goes from beats.onsets[i] to beats.ends[i], with its highest point at beats.peaks[i].
     """
 
     analysis_closed = pyqtSignal()      # sent to the main window when this window is closed
 
-    def __init__(self, x_data, y_data, minima_indices, maxima_indices, unit="nN",
+    def __init__(self, x_data, y_data, beats, unit="nN",
                  file_name="", steps_rows=()):
         """Keep the data, calculate all results, create the widgets, then build the layout in init_ui().
 
@@ -55,13 +55,11 @@ class AnalysisWindow(QWidget):
 
         self.x_data = x_data.copy()
         self.y_data = y_data.copy()
-        self.minima_indices = minima_indices.copy()
-        self.maxima_indices = maxima_indices.copy()
-        self.number_of_beats = metrics.number_of_beats(self.minima_indices)
+        self.beats = beats.copy()  # our own copy: changes in the main window don't reach this window
+        self.number_of_beats = len(self.beats)
 
         # all results are calculated once, here: one row per beat x 7 metrics, and 5 statistics x 8 columns
-        self.per_contraction_data = metrics.per_beat_metrics(self.x_data, self.y_data, self.minima_indices,
-                                                             self.maxima_indices)
+        self.per_contraction_data = metrics.per_beat_metrics(self.x_data, self.y_data, self.beats)
         self.stats_data = metrics.summary_statistics(self.per_contraction_data, self.y_data)
         self.curr_table = None              # which table is shown: None, "contractions" or "stats"
 
@@ -117,7 +115,7 @@ class AnalysisWindow(QWidget):
         self.setStyleSheet("font-family: Arial; font-size: 16px;")
         self.stats_table.setMinimumSize(QSize(self.width() - 20, 250))
 
-        freq = metrics.frequency(self.x_data, self.minima_indices)
+        freq = metrics.frequency(self.x_data, self.beats)
         self.freq_label.setText(f"Frequency: f = {freq:.2f} [Hz]")
         self.freq_label.setAlignment(Qt.AlignLeft)
         self.fill_in_table()
@@ -205,7 +203,7 @@ class AnalysisWindow(QWidget):
         for name, line in zip(metrics.STATISTICS, self.stats_data):
             stats_rows.append([name] + list(line))
         stats_rows.append([])  # an empty row
-        stats_rows.append(["Frequency [Hz]", metrics.frequency(self.x_data, self.minima_indices)])
+        stats_rows.append(["Frequency [Hz]", metrics.frequency(self.x_data, self.beats)])
 
         try:
             excel.write_excel(file_path, [("Per contraction", beat_rows), ("Statistics", stats_rows),
@@ -218,7 +216,7 @@ class AnalysisWindow(QWidget):
         file_path = self.ask_save_path(file_format, f"_beat_{self.curr_peak}")
         if not file_path:            # the user pressed Cancel
             return
-        indices = metrics.beat_range(self.minima_indices, self.curr_peak)
+        indices = metrics.beat_range(self.beats, self.curr_peak)
         tables.write_xy(file_path, self.x_data[indices], self.y_data[indices], file_format)
 
     def export_beat_excel(self):
@@ -229,7 +227,7 @@ class AnalysisWindow(QWidget):
 
         signal_title = "Force [nN]" if self.unit == "nN" else "Deflection [nm]"
         beat_rows = [["Time [s]", signal_title]]  # the first row: the titles
-        indices = metrics.beat_range(self.minima_indices, self.curr_peak)  # the points of this beat only
+        indices = metrics.beat_range(self.beats, self.curr_peak)
         for x, y in zip(self.x_data[indices], self.y_data[indices]):
             beat_rows.append([x, y])
 
@@ -270,7 +268,7 @@ class AnalysisWindow(QWidget):
         label = "Force" if self.unit == "nN" else "Deflection"
         self.canvas.draw_template(f"Peak #{self.curr_peak} Overview", x_label="Time [s]",
                                   y_label=f"{label} [{self.unit}]")
-        indices = metrics.beat_range(self.minima_indices, self.curr_peak)
+        indices = metrics.beat_range(self.beats, self.curr_peak)
         peak_x = self.x_data[indices] - self.x_data[indices][0]      # time from the start of this beat
         peak_y = self.y_data[indices]
         self.canvas.axis.plot(peak_x, peak_y, label="Contraction", color="#a80314")
