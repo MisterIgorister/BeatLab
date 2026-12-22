@@ -1,6 +1,6 @@
 """The shapes of the data. No Qt: can be used and tested without any window.
 
-Beats: where every beat starts (onset), where it is highest (peak) and where it ends (end).
+Beats: where every beat starts (onset), where it is highest (peak), where it ends (end) and its resting level.
 """
 from dataclasses import dataclass
 
@@ -11,12 +11,13 @@ import numpy as np
 class Beats:
     """The found beats. Beat i starts at onsets[i], is highest at peaks[i] and ends at ends[i].
 
-    All three are NumPy arrays of indices into x_data / y_data, and all three have the same length:
-    one number per beat.
+    These three are NumPy arrays of indices into x_data / y_data. levels[i] is not an index: it is the height
+    of the signal at rest just before beat i (nm or nN). All four have the same length: one number per beat.
     """
     onsets: np.ndarray
     peaks: np.ndarray
     ends: np.ndarray
+    levels: np.ndarray
 
     def __len__(self):
         """The number of beats, so len(beats) works like len() of a list."""
@@ -28,13 +29,21 @@ class Beats:
         Without .copy() the new object would share the arrays with the old one,
         and a change in one would change the other too.
         """
-        return Beats(self.onsets.copy(), self.peaks.copy(), self.ends.copy())
+        return Beats(self.onsets.copy(), self.peaks.copy(), self.ends.copy(), self.levels.copy())
 
-    @classmethod
-    def from_extrema(cls, minima, maxima):
-        """Make the beats from the minima and maxima of find_extrema().
+    def scaled(self, factor):
+        """A new Beats for a signal that was multiplied by factor (calibration).
 
-        Beat i: starts at minimum i, peak at maximum i, ends at minimum i + 1.
-        So the onsets are all minima except the last one, and the ends are all minima except the first one.
+        The positions stay the same; only the levels are heights, so only they are multiplied.
         """
-        return cls(onsets=minima[:-1].copy(), peaks=maxima.copy(), ends=minima[1:].copy())
+        return Beats(self.onsets.copy(), self.peaks.copy(), self.ends.copy(), self.levels * factor)
+
+    def same_as(self, other):
+        """True when the other Beats has the same onsets, peaks, ends and levels.
+
+        `==` can't be used: for NumPy arrays it compares point by point and gives an array, not one True / False.
+        """
+        return (np.array_equal(self.onsets, other.onsets) and np.array_equal(self.peaks, other.peaks)
+                and np.array_equal(self.ends, other.ends)
+                # allclose: "almost equal", because decimal numbers can differ in the last digit
+                and np.allclose(self.levels, other.levels))

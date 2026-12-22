@@ -1,6 +1,6 @@
-"""Finding the beats: minima, maxima and onsets of the signal. No Qt: can be used and tested without any window.
+"""Finding the beats: peaks, onsets and ends of the signal. No Qt: can be used and tested without any window.
 
-One beat = onset -> maximum (peak) -> end.
+One beat = onset -> peak -> end. The peaks are found first; the onset and the end are searched around each peak.
 """
 import numpy as np
 from scipy.signal import find_peaks
@@ -14,36 +14,14 @@ REST_TIME = 0.3
 MIN_REST_POINTS = 5
 
 
-def find_extrema(y, prominence, distance=5):
-    """Indices of the minima and the maxima of the signal; returns (minima, maxima).
+def find_beat_peaks(y, prominence, distance=5):
+    """Indices of the peaks of the signal: every point that stands out by at least `prominence` from its surroundings.
 
-    A maximum before the first minimum or after the last minimum is dropped, because a beat must start and end
-    with a minimum. Either array can be empty.
+    distance = the smallest number of points between two peaks.
     """
-    # minima of the signal are the peaks of the upside-down signal
-    minima, _ = find_peaks(-y, prominence=prominence, distance=distance)
-    maxima, _ = find_peaks(y, prominence=prominence, distance=distance)
+    peaks, _ = find_peaks(y, prominence=prominence, distance=distance)
+    return peaks
 
-    # not "is the array non-empty", so a single extremum at index 0 counted as "nothing found". .size counts.
-    if maxima.size == 0 or minima.size == 0:
-        return minima, maxima
-
-    if maxima[0] < minima[0]:
-        maxima = maxima[1:]
-    if maxima.size and maxima[-1] > minima[-1]:
-        maxima = maxima[:-1]
-    return minima, maxima
-
-
-def extrema_are_valid(minima, maxima):
-    """True when the extrema form complete beats: at least one maximum, and one maximum less than minima.
-    """
-    return maxima.size > 0 and maxima.size == minima.size - 1
-
-
-def empty_indices():
-    """An empty array of indices (no extrema found yet)."""
-    return np.array([], dtype=int)
 
 def suggest_prominence(y):
     """A good first guess for the prominence: 30 % of the height of the signal."""
@@ -113,43 +91,70 @@ def find_end(y, peak, next_minimum, threshold):
     return i
 
 
-def find_beats(x, y, minima, maxima, k, rest_time=REST_TIME):
-    """The beats with their onsets and ends, both found with the threshold (resting level + k x noise).
+def find_beats(x, y, peaks, k, rest_time=REST_TIME):
+    """The complete beats around the peaks; returns (beats, dropped).
 
+    For every peak: the resting level and the noise are measured before its rise, and threshold = level + k x noise.
     onset = last point at or below the threshold before the peak; end = first point back at or below it after the peak.
-    minima, maxima  from find_extrema(); beat i lies between minima[i] and minima[i + 1], with its peak at maxima[i].
-    k  how many times the noise the signal must rise above the resting level; bigger k = later onset, earlier end.
-    rest_time  how many seconds before the rise are used for the resting level and the noise.
-    If the peak is not above the threshold, the minima stay the onset and the end.
+    The onset is searched back to the previous kept peak (or the start of the recording), the end forward to the
+    next peak (or the end of the recording).
+    A peak is left out when its beat can't be measured: too little rest before it, the peak is not above the
+    threshold (noise), or the recording ends before the signal falls back.
+    beats  a Beats with the kept beats, or None when no beat was kept.
+    dropped  a list of pairs (time of the peak [s], reason), one for every peak that was left out.
     """
-    onsets = []
-    ends = []
-    for i in range(len(maxima)):
-        minimum = minima[i]  # the lowest point before this beat
-        next_minimum = minima[i + 1]  # the lowest point after this beat
-        peak = maxima[i]
-        start = maxima[i - 1] if i > 0 else 0  # the peak of the previous beat, or the start of the signal
+    onsets, kept_peaks, ends, levels, dropped = [], [], [], [], []
+    last = len(y) - 1  # the index of the last point
+    for j, peak in enumerate(peaks):
+        # the previous KEPT peak, or the first point: a left-out noise peak must not cut the rest before this beat
+        left = kept_peaks[-1] if kept_peaks else 0
+        right = peaks[j + 1] if j < len(peaks) - 1 else last  # the next peak, or the last point
+        # argmin gives the position of the lowest value inside the slice; + left turns it into an index of y
+        minimum = left + np.argmin(y[left:peak + 1])  # the lowest point before this beat
+        next_minimum = peak + np.argmin(y[peak:right + 1])  # the lowest point after it
         foot = rough_foot(y, minimum, peak)  # where the rest before this beat ends, roughly
-        level, noise = rest_level_and_noise(x, y, start, foot, rest_time)
+
+        if foot - left + 1 < MIN_REST_POINTS:  # not enough points before the rise to measure the rest
+            if left == 0:  # the first beat: the recording starts during it
+                dropped.append((x[peak], "the recording starts during the beat"))
+            else:
+                dropped.append((x[peak], "too little rest before the beat"))
+            continue  # skip the rest of the loop and go to the next peak
+        level, noise = rest_level_and_noise(x, y, left, foot, rest_time)
         threshold = level + k * noise
-        if threshold < y[peak]:
-            onset = find_onset(y, minimum, peak, threshold)
-            end = find_end(y, peak, next_minimum, threshold)
-        else:  # the peak is not even above the threshold (a very noisy or very small beat): keep the minima
-            onset = minimum
-            end = next_minimum
+        if y[peak] <= threshold:
+            dropped.append((x[peak], "the peak is not above the noise"))
+            continue
+        onset = find_onset(y, minimum, peak, threshold)
+        end = find_end(y, peak, next_minimum, threshold)
+        if y[end] > threshold and right == last:  # the last beat never comes back down
+            dropped.append((x[peak], "the recording ends during the beat"))
+            continue
         onsets.append(onset)
+        kept_peaks.append(peak)
         ends.append(end)
-    return Beats(onsets=np.array(onsets, dtype=int), peaks=maxima.copy(), ends=np.array(ends, dtype=int))
+        levels.append(level)  # the resting level just before this beat
+
+    if len(kept_peaks) == 0:
+        return None, dropped
+    beats = Beats(onsets=np.array(onsets, dtype=int), peaks=np.array(kept_peaks, dtype=int),
+                  ends=np.array(ends, dtype=int), levels=np.array(levels, dtype=float))
+    return beats, dropped
+
 
 def estimate_beats(x, y, prominence, k, rest_time):
-    """Everything for the preview: returns (minima, maxima, beats, message).
+    """Everything for the preview: returns (peaks, beats, dropped, message).
 
-    beats is None when the extrema don't form complete beats; message then says why (otherwise it is "").
+    peaks = all peaks found with the prominence; beats = the complete beats (or None); dropped = the left-out
+    peaks with their reasons; message = a short text for the status bar.
     """
-    minima, maxima = find_extrema(y, prominence)
-    if maxima.size == 0 or minima.size == 0:
-        return minima, maxima, None, "No extrema were found. Try a smaller prominence."
-    if not extrema_are_valid(minima, maxima):
-        return minima, maxima, None, "Not an appropriate number of extrema. Try another prominence."
-    return minima, maxima, find_beats(x, y, minima, maxima, k, rest_time), ""
+    peaks = find_beat_peaks(y, prominence)
+    if peaks.size == 0:
+        return peaks, None, [], "No peaks were found. Try a smaller prominence."
+    beats, dropped = find_beats(x, y, peaks, k, rest_time)
+    if beats is None:
+        return peaks, None, dropped, "No complete beats were found. Try another prominence."
+    message = f"{len(beats)} beats"
+    if dropped:  # an empty list counts as False
+        message += f", {len(dropped)} left out (first: {dropped[0][0]:.1f} s, {dropped[0][1]})"
+    return peaks, beats, dropped, message

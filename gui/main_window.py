@@ -15,6 +15,7 @@ from PyQt5.QtCore import QSettings, QSize, Qt, QTimer
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 
 from core import detection, file_io, preprocessing, steps
+from core.models import Beats
 from export import excel, tables
 from gui.analysis_window import AnalysisWindow
 from gui.dialogs import ask_excel_path, ask_mode, show_error
@@ -51,9 +52,10 @@ class MainWindow(QMainWindow):
         self.redo_list = []
         # the photograph made just after loading; Reset processing goes back to it
         self.loaded_state = None
-        # positions (indices into x_data / y_data) of the found minima and maxima
-        self.minima_indices = detection.empty_indices()
-        self.maxima_indices = detection.empty_indices()
+        # the applied beats (onsets, peaks, ends), or None before "Apply beats" was pressed
+        self.beats = None
+        # the settings used for the applied beats: (prominence, k, rest window), or None
+        self.beat_settings = None
 
         self.next_step = None
         self.file_name = ""  # the name of the loaded file
@@ -74,7 +76,7 @@ class MainWindow(QMainWindow):
         # ---- processing: one button per step
         self.normalise_button = QPushButton("Normalise to zero", self)
         self.baseline_button = QPushButton("Remove background", self)
-        self.extrema_button = QPushButton("Find extrema", self)
+        self.extrema_button = QPushButton("Apply beats", self)
         self.calibrate_button = QPushButton("Calibrate", self)
         self.savgol_button = QPushButton("Savitzky–Golay filter", self)
         self.undo_button = QPushButton("Undo", self)
@@ -173,7 +175,7 @@ class MainWindow(QMainWindow):
         self.radio_f.clicked.connect(self.change_mode)
         self.normalise_button.clicked.connect(self.normalise_to_zero)
         self.baseline_button.clicked.connect(self.remove_background)
-        self.extrema_button.clicked.connect(self.find_extrema)
+        self.extrema_button.clicked.connect(self.apply_beats)
         self.calibrate_button.clicked.connect(self.calibrate)
         self.savgol_button.clicked.connect(self.apply_savgol)
         self.analyse_data_button.clicked.connect(self.analyse_data)
@@ -190,8 +192,10 @@ class MainWindow(QMainWindow):
         self.window_spin.lineEdit().returnPressed.connect(self.setFocus)
         # a new order: draw the dashed line again
         self.order_spin.valueChanged.connect(self.show_baseline_preview)
-        self.k_spin.valueChanged.connect(self.redraw_onsets)
-        self.rest_spin.valueChanged.connect(self.redraw_onsets)
+        # a new value in one of the three boxes: show a new preview of the beats
+        self.prominence_spin.valueChanged.connect(self.beat_settings_changed)
+        self.k_spin.valueChanged.connect(self.beat_settings_changed)
+        self.rest_spin.valueChanged.connect(self.beat_settings_changed)
 
     def build_side_panel(self):
         """Put all groups of buttons under each other and return them inside a scroll area."""
@@ -289,8 +293,8 @@ class MainWindow(QMainWindow):
         """Enable only the button of the next step; all the other step buttons are disabled."""
         self.normalise_button.setEnabled(self.next_step == NORMALISE)
         self.baseline_button.setEnabled(self.next_step == BASELINE)
-        self.extrema_button.setEnabled(self.next_step == EXTREMA)
-        self.suggest_button.setEnabled(self.next_step == EXTREMA)
+        self.extrema_button.setEnabled(self.can_apply_beats())
+        self.suggest_button.setEnabled(self.beat_step_reached())
         self.calibrate_button.setEnabled(self.next_step == CALIBRATE)
         self.analyse_data_button.setEnabled(self.next_step == ANALYSE)
         # the mode can be changed only when a recording is open and no step was done yet
@@ -303,8 +307,8 @@ class MainWindow(QMainWindow):
         self.reset_button.setEnabled(self.next_step is not None)
         self.update_actions()  # the menu items copy the state of the buttons
 
-    def plot_data(self, show_extrema=False):
-        """Redraw the whole signal; with show_extrema=True also the minima (blue), maxima (green), onsets (orange) and ends (purple)."""
+    def plot_data(self):
+        """Redraw the whole signal, the applied beats (filled markers) and the preview of new beats (empty markers)."""
         self.canvas.axis.clear()
 
         y_label = ""
@@ -322,21 +326,35 @@ class MainWindow(QMainWindow):
         )
         self.canvas.axis.plot(self.x_data, self.y_data, color="#a80314", label="Contractions")
 
-        if show_extrema:
-            self.canvas.axis.plot(self.x_data[self.minima_indices], self.y_data[self.minima_indices], 'bo',
-                                  label="Minima")
-            self.canvas.axis.plot(self.x_data[self.maxima_indices], self.y_data[self.maxima_indices], 'go',
-                                  label="Maxima")
-            # onsets and ends only for complete beats; with wrong extrema find_beats would not work
-            if detection.extrema_are_valid(self.minima_indices, self.maxima_indices):
-                beats = self.get_beats()  # once, and use it for both markers
-                self.canvas.axis.plot(self.x_data[beats.onsets], self.y_data[beats.onsets], '^', color="orange",
-                                      label="Onsets")
-                self.canvas.axis.plot(self.x_data[beats.ends], self.y_data[beats.ends], 'v', color="purple",
-                                      label="Ends")
+        # the applied beats: filled markers
+        if self.beats is not None:
+            self.plot_points(self.beats.onsets, "^", "orange", "Onsets", filled=True)
+            self.plot_points(self.beats.peaks, "o", "green", "Peaks", filled=True)
+            self.plot_points(self.beats.ends, "v", "purple", "Ends", filled=True)
+
+        # the preview: empty markers, only when the boxes show other values than the applied ones
+        preview = self.get_preview()
+        if preview is not None:
+            peaks, beats, dropped, message = preview  # take the four items apart
+            self.plot_points(peaks, "o", "green", "Peaks (preview)", filled=False)
+            if beats is not None:
+                self.plot_points(beats.onsets, "^", "orange", "Onsets (preview)", filled=False)
+                self.plot_points(beats.ends, "v", "purple", "Ends (preview)", filled=False)
+                message += ". Press Apply beats to keep them."
+            if dropped:  # the left-out peaks get a red cross
+                # dropped holds pairs (time, reason); searchsorted finds the index of each time in x_data
+                left_out = np.searchsorted(self.x_data, [time for time, reason in dropped])
+                self.plot_points(left_out, "x", "red", "Left out (preview)", filled=True)
+            self.statusBar().showMessage("Preview: " + message)
 
         self.canvas.axis.legend()
         self.canvas.draw()          # nothing appears on screen until draw() is called
+
+    def plot_points(self, indices, marker, color, label, filled):
+        """Mark some points of the signal; filled=False draws only the outline of each marker."""
+        face = color if filled else "none"  # "none": the inside of the marker stays empty
+        self.canvas.axis.plot(self.x_data[indices], self.y_data[indices], marker, color=color,
+                              markerfacecolor=face, linestyle="none", label=label)
 
     def show_error(self, text):
         """Show an error dialog on top of this window."""
@@ -380,10 +398,23 @@ class MainWindow(QMainWindow):
         # the data
         self.x_data = np.array(x_values, dtype=float)
         self.y_data = np.array(y_values, dtype=float)
-        self.minima_indices = np.array(info["minima"], dtype=int)
-        self.maxima_indices = np.array(info["maxima"], dtype=int)
-        self.next_step = info["next step"]
         self.done_steps = info["steps"]
+        self.beats = None
+        self.beat_settings = None
+        if len(info["peaks"]) > 0:  # the file has applied beats
+            onsets = np.array(info["onsets"], dtype=int)
+            levels = np.array(info["levels"], dtype=float)
+            if len(levels) == 0:  # an older file without levels: take the signal at the onsets instead
+                levels = self.y_data[onsets]
+            self.beats = Beats(onsets=onsets,
+                               peaks=np.array(info["peaks"], dtype=int),
+                               ends=np.array(info["ends"], dtype=int),
+                               levels=levels)
+            # the boxes show the values these beats were found with; this happens before next_step is set,
+            # so the boxes don't draw a preview yet
+            self.set_beat_boxes()
+            self.beat_settings = self.get_beat_settings()
+        self.next_step = info["next step"]
 
         # the names: an exported file remembers the name of the original recording
         opened_name = os.path.basename(file_path)  # only the name, without the folders
@@ -395,10 +426,10 @@ class MainWindow(QMainWindow):
         self.export_as_txt_button.setEnabled(True)
         self.export_as_csv_button.setEnabled(True)
         self.export_excel_button.setEnabled(True)
-        # the filter can be used only once, and only before the extrema are found
+        # the filter can be used only once, and only before the beats are applied
         step_names = [name for name, values in self.done_steps]
         filter_used = "Savitzky-Golay filter" in step_names
-        self.savgol_button.setEnabled(not filter_used and len(self.maxima_indices) == 0)
+        self.savgol_button.setEnabled(not filter_used and self.beats is None)
 
         self.add_recent_file(file_path)
         self.loaded_state = self.get_state()  # photograph of the recording just after loading
@@ -429,22 +460,25 @@ class MainWindow(QMainWindow):
         Retry asks again, Cancel undoes it."""
         before = self.get_state()  # photograph BEFORE the step changes anything
         uncalibrated = self.y_data
+        uncalibrated_beats = self.beats  # remembered for Retry and Cancel
         while True:
             factor = self.get_float_value("Set calibration parameter", "Enter calibration parameter",
                                           minimum=0.000001, decimals=6)
             if factor is None:
                 return
             self.y_data = preprocessing.calibrate(uncalibrated, factor)
+            self.beats = uncalibrated_beats.scaled(factor)  # the resting levels change with the signal
             self.radio_f.setChecked(True)
-            self.plot_data(show_extrema=True)
+            self.plot_data()
 
             response = self.ask("Calibration Setting", "Proceed with current calibration value?")
             if response == QMessageBox.Ok:
                 break
             # Retry and Cancel: back to the uncalibrated signal
             self.y_data = uncalibrated
+            self.beats = uncalibrated_beats
             self.radio_d.setChecked(True)
-            self.plot_data(show_extrema=True)
+            self.plot_data()
             if response != QMessageBox.Retry:
                 return
 
@@ -464,42 +498,74 @@ class MainWindow(QMainWindow):
         self.update_step_buttons()
         self.show_baseline_preview()  # the next step is the background, so show it
 
-    def find_extrema(self):
-        """Find the minima and maxima with the prominence from the settings panel and show them."""
-        before = self.get_state()  # photograph BEFORE the step changes anything
+    def beat_step_reached(self):
+        """True when the beats can be found: from "Apply beats" on (also after calibration)."""
+        return self.next_step in (EXTREMA, CALIBRATE, ANALYSE)
+
+    def get_beat_settings(self):
+        """The values of the three beat boxes as one tuple: (prominence, k, rest window)."""
+        return self.prominence_spin.value(), self.k_spin.value(), self.rest_spin.value()
+
+    def set_beat_boxes(self):
+        """Put the values of the last "Find beats" step into the three boxes (used after opening a file)."""
+        for name, values in reversed(self.done_steps):  # reversed: start from the last step
+            if name == "Find beats":
+                self.prominence_spin.setValue(values["prominence"])
+                self.k_spin.setValue(values["k"])
+                self.rest_spin.setValue(values["rest window"])
+                return
+
+    def get_preview(self):
+        """The estimated beats for the values in the boxes: (peaks, beats, dropped, message), or None."""
+        if not self.beat_step_reached():  # too early
+            return None
+        settings = self.get_beat_settings()
+        if self.beats is not None and settings == self.beat_settings:  # already applied
+            return None
+        prominence, k, rest_time = settings  # take the tuple apart
+        return detection.estimate_beats(self.x_data, self.y_data, prominence, k, rest_time)
+
+    def beat_settings_changed(self):
+        """A value in one of the beat boxes has changed: draw the new preview."""
+        if not self.beat_step_reached():
+            return
+        if self.get_preview() is None:  # the boxes are back at the applied values
+            self.statusBar().clearMessage()  # the old "Preview: ..." text would be wrong now
+        self.plot_data()
+        self.extrema_button.setEnabled(self.can_apply_beats())
+        self.update_actions()  # "Apply beats" in the menu follows the button
+
+    def apply_beats(self):
+        """Keep the beats of the preview; they replace the beats applied before (if there were any)."""
         self.setFocus()  # the cursor leaves the number box, so Ctrl+Z works for our Undo
-        prominence = self.prominence_spin.value()
-        self.minima_indices, self.maxima_indices = detection.find_extrema(self.y_data, prominence)
-
-        if self.maxima_indices.size == 0 or self.minima_indices.size == 0:
-            self.show_error("No extrema were found. Try a smaller prominence.")
-            self.restore_state(before)  # the step was not finished: put everything back
+        if not self.can_apply_beats():  # nothing new to apply
             return
-
-        self.plot_data(show_extrema=True)
-        if not detection.extrema_are_valid(self.minima_indices, self.maxima_indices):
-            self.show_error("Not an appropriate number of extrema! Try another prominence.")
-            self.restore_state(before)  # the step was not finished: put everything back
-            return
+        before = self.get_state()  # photograph BEFORE the step changes anything
+        prominence, k, rest_time = self.get_beat_settings()
+        self.beats = self.get_preview()[1]  # the beats of the preview
+        self.beat_settings = (prominence, k, rest_time)
 
         self.save_state(before)  # the step is finished, so keep the photograph
-        self.add_step("Find extrema", {"prominence": prominence})
-        self.savgol_button.setDisabled(True)  # filtering now would move the found extrema
-        if self.radio_f.isChecked():  # data loaded as force: no calibration needed
-            self.next_step = ANALYSE
-        else:
-            self.next_step = CALIBRATE
+        self.add_step("Find beats", {"prominence": prominence, "k": k, "rest window": rest_time})
+        self.savgol_button.setDisabled(True)  # filtering now would move the found beats
+        if self.next_step == EXTREMA:  # the first time; later the next step stays as it is
+            if self.radio_f.isChecked():  # data loaded as force: no calibration needed
+                self.next_step = ANALYSE
+            else:
+                self.next_step = CALIBRATE
+        self.plot_data()
+        self.statusBar().showMessage(f"{len(self.beats)} beats applied", 8000)
         self.update_step_buttons()
 
-    def get_beats(self):
-        """The beats of the current signal, with their onsets found with k and the rest window from Settings."""
-        return detection.find_beats(self.x_data, self.y_data, self.minima_indices, self.maxima_indices,
-                                    self.k_spin.value(), self.rest_spin.value())
-
-    def redraw_onsets(self):
-        """k or the rest window has changed: draw the onsets again, but only when the extrema were already found."""
-        if self.maxima_indices.size > 0:
-            self.plot_data(show_extrema=True)
+    def can_apply_beats(self):
+        """True when the preview has complete beats and they are not the same as the applied ones."""
+        preview = self.get_preview()
+        if preview is None:
+            return False
+        beats = preview[1]  # counting starts at 0, so [1] is the second item: the beats
+        if beats is None:  # peaks were found, but no complete beat
+            return False
+        return self.beats is None or not beats.same_as(self.beats)
 
     def suggest_prominence(self):
         """Put a suggested prominence into the box; the user can still change it."""
@@ -524,10 +590,12 @@ class MainWindow(QMainWindow):
         poly_order = self.order_spin.value()  # read the number from the box
         baseline = preprocessing.polynomial_baseline(self.y_data, poly_order)
         self.y_data = self.y_data - baseline
-        self.plot_data()
         self.save_state(before)  # the step is finished, so keep the photograph
         self.add_step("Remove background", {"polynomial order": poly_order})
         self.next_step = EXTREMA
+        # a good first prominence for the new signal; with the starting value 1 the noise would count as beats
+        self.prominence_spin.setValue(detection.suggest_prominence(self.y_data))
+        self.plot_data()  # draws the signal and the first preview
         self.update_step_buttons()
 
     def get_float_value(self, title, prompt, minimum=0.0, decimals=3):
@@ -562,7 +630,7 @@ class MainWindow(QMainWindow):
         self.analysis_window = AnalysisWindow(
             x_data=self.x_data,
             y_data=self.y_data,
-            beats=self.get_beats(),
+            beats=self.beats,
             unit=unit_of(self.radio_f.isChecked()),
             file_name=self.file_name,
             steps_rows=self.get_steps_rows(),
@@ -583,10 +651,9 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Saved: " + file_path, 8000)
 
     def get_info_lines(self):
-        """Return the lines with "#" for an exported file: mode, next step, finished steps, extrema."""
+        """Return the lines with "#" for an exported file: mode, next step, finished steps, beats."""
         mode = "Force" if self.radio_f.isChecked() else "Deflection"
-        return steps.info_lines(self.file_name, mode, self.next_step, self.done_steps,
-                                self.minima_indices, self.maxima_indices)
+        return steps.info_lines(self.file_name, mode, self.next_step, self.done_steps, self.beats)
 
     def get_steps_rows(self):
         """Return the rows of the Excel sheet "Steps" for the current recording."""
@@ -619,8 +686,8 @@ class MainWindow(QMainWindow):
         """Go back to the starting state: no data, only "Load Data" available."""
         self.x_data = np.array([])
         self.y_data = np.array([])
-        self.minima_indices = detection.empty_indices()
-        self.maxima_indices = detection.empty_indices()
+        self.beats = None
+        self.beat_settings = None
         self.loaded_state = None  # forget the original signal too
         self.history.clear()  # no recording: nothing left to undo
         self.redo_list.clear()  # ... or to redo
@@ -644,8 +711,8 @@ class MainWindow(QMainWindow):
         return {
             # .copy() makes an independent array, so later steps can't change the photograph
             "y_data": self.y_data.copy(),
-            "minima": self.minima_indices.copy(),
-            "maxima": self.maxima_indices.copy(),
+            "beats": self.beats,  # a Beats is never changed, only replaced, so no copy is needed
+            "beat_settings": self.beat_settings,
             "next_step": self.next_step,
             "force_mode": self.radio_f.isChecked(),  # True = Force, False = Deflection
             "filter_available": self.savgol_button.isEnabled(),  # can the filter still be used?
@@ -661,8 +728,8 @@ class MainWindow(QMainWindow):
         """Put back everything that is stored in the photograph."""
         # the data
         self.y_data = state["y_data"]
-        self.minima_indices = state["minima"]
-        self.maxima_indices = state["maxima"]
+        self.beats = state["beats"]
+        self.beat_settings = state["beat_settings"]
         self.next_step = state["next_step"]
         self.done_steps = state["done_steps"].copy()  # a copy, so new steps don't change the photograph
         self.update_log()
@@ -677,9 +744,7 @@ class MainWindow(QMainWindow):
         self.savgol_button.setEnabled(state["filter_available"])
         self.update_step_buttons()
 
-        # the plot: draw the points only if there are any
-        has_extrema = self.minima_indices.size > 0
-        self.plot_data(show_extrema=has_extrema)
+        self.plot_data()  # the signal, the applied beats and the preview
         self.show_baseline_preview()  # Undo can bring us back to the background step
 
     def undo(self):
@@ -732,7 +797,7 @@ class MainWindow(QMainWindow):
         # first create the actions and keep them in variables ...
         self.normalise_action = self.make_action("Normalise to zero", self.normalise_button)
         self.baseline_action = self.make_action("Remove background", self.baseline_button)
-        self.extrema_action = self.make_action("Find extrema", self.extrema_button)
+        self.extrema_action = self.make_action("Apply beats", self.extrema_button)
         self.calibrate_action = self.make_action("Calibrate...", self.calibrate_button)
         self.savgol_action = self.make_action("Savitzky–Golay filter", self.savgol_button)
         self.undo_action = self.make_action("Undo", self.undo_button, "Ctrl+Z")
@@ -784,7 +849,7 @@ class MainWindow(QMainWindow):
         self.set_icon(self.baseline_action, "background.svg", None,
                       "Remove background: subtract the dashed line from the signal")
         self.set_icon(self.extrema_action, "extrema.svg", None,
-                      "Find extrema: mark the minima and maxima of the contractions")
+                      "Apply beats: keep the beats shown in the preview")
         self.set_icon(self.calibrate_action, "calibrate.svg", None,
                       "Calibrate: turn deflection [nm] into force [nN]")
         self.set_icon(self.savgol_action, "smooth.svg", None,
