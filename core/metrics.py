@@ -13,6 +13,14 @@ from scipy.integrate import trapezoid
 METRICS = ["Amplitude", "Rise Time", "Fall Time", "Duration", "AUC", "Rise Slope", "Fall Slope",
            "T50", "T90", "FWHM"]
 STATISTICS = ["Min", "Max", "Mean", "SD", "Median"]
+INTERVAL_STATISTICS = ["Mean [s]", "SD [s]", "CV [%]", "RMSSD [s]"]
+
+# possible outliers: beats that are very different from the other beats of the same recording
+OUTLIER_METRICS = ["Amplitude", "Rise Time", "Fall Time", "Duration"]  # only these are checked
+MIN_BEATS_FOR_OUTLIERS = 5  # with fewer beats we can't say what is normal
+OUTLIER_LIMIT = 3.5  # how many "normal differences" away from the median is too far
+MIN_DIFFERENCE = 0.1  # and at least 10 % away from the median
+MIN_POINTS = 2.5  # and, for times, more than two points of the recording
 
 def amplitude(y, beats):
     """The height of each beat: from its own resting level up to its peak."""
@@ -122,15 +130,67 @@ def summary_statistics(per_beat, y):
     columns.append(summarise(y))                   # column 8 = the whole signal (see signal_header)
     return np.array(columns).T                     # .T: columns become rows -> 5 rows x 8 columns
 
+def find_outliers(x, per_beat):
+    """Which numbers in the table of per_beat_metrics() are very different from the other beats?
 
-def frequency(x, beats):
-    """Beat frequency [Hz]: number of intervals between onsets divided by the time from the first to the last onset.
-
-    With only one beat there is no interval, so there is no frequency: NaN.
+    Returns a table of the same size with True / False. It only marks numbers, it removes nothing.
     """
-    if len(beats) < 2:
+    outliers = np.zeros(per_beat.shape, dtype=bool)  # zeros as bool: everything False
+    if len(per_beat) < MIN_BEATS_FOR_OUTLIERS:
+        return outliers
+
+    step = np.median(np.diff(x))  # the usual time between two points of the recording
+    for name in OUTLIER_METRICS:
+        column = METRICS.index(name)
+        values = per_beat[:, column]  # this metric of all beats
+        median = np.median(values)
+        distances = np.abs(values - median)  # how far every beat is from the median
+        # the median distance (MAD); 1.4826 * MAD is about the SD, but one odd beat can't make it big
+        normal_difference = 1.4826 * np.median(distances)
+
+        too_far = distances > OUTLIER_LIMIT * normal_difference
+        big_enough = distances > MIN_DIFFERENCE * abs(median)
+        if name != "Amplitude":  # a time: a difference of one or two points is only rounding
+            big_enough = big_enough & (distances > MIN_POINTS * step)
+        outliers[:, column] = too_far & big_enough  # both must be True
+    return outliers
+
+def beat_intervals(x, beats, included):
+    """The times between the onsets of neighbouring beats [s]; both beats of an interval must be included.
+
+    included  one True / False per beat.
+    Returns two arrays: the index of the first beat of every interval, and the intervals themselves.
+    """
+    values = np.diff(x[beats.onsets])  # diff: every onset time minus the one before it
+    both_included = included[:-1] & included[1:]  # beat 1 and 2, beat 2 and 3, ...; & means "and"
+    first_beats = np.flatnonzero(both_included)  # the positions of all True values
+    return first_beats, values[both_included]
+
+
+def interval_statistics(first_beats, values):
+    """Mean [s], SD [s], CV [%] and RMSSD [s] of the intervals (the order of INTERVAL_STATISTICS).
+
+    A number that can't be calculated, because there are too few intervals, is NaN.
+    """
+    mean = np.mean(values) if len(values) > 0 else np.nan
+    sd = np.std(values, ddof=1) if len(values) > 1 else np.nan
+    cv = 100 * sd / mean  # the SD in percent of the mean
+
+    # RMSSD: compare every interval with the next one
+    differences = np.diff(values)
+    # intervals 1-2 and 2-3 follow each other: their first beats differ by exactly 1
+    follow_each_other = np.diff(first_beats) == 1
+    differences = differences[follow_each_other]
+    rmssd = np.sqrt(np.mean(differences ** 2)) if len(differences) > 0 else np.nan
+    return [mean, sd, cv, rmssd]
+
+
+def frequency(x, beats, included):
+    """Beat frequency [Hz]: 1 divided by the mean interval; NaN when there is no interval."""
+    first_beats, values = beat_intervals(x, beats, included)
+    if len(values) == 0:
         return np.nan
-    return (len(beats) - 1) / (x[beats.onsets[-1]] - x[beats.onsets[0]])
+    return 1 / np.mean(values)
 
 
 def beat_range(beats, beat):

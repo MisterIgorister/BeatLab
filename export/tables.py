@@ -31,10 +31,14 @@ def write_table(file_path, headers, row_labels, rows, file_format):
             for label, line in zip(row_labels, rows):
                 file.write(f"{label:^20}")
                 for entry in line:
-                    file.write(f"{entry:^20.5f}")
-                file.write("\n")
+                    if isinstance(entry, str):  # a word, for example "yes"
+                        file.write(f"{entry:^20}")
+                    else:
+                        file.write(f"{entry:^20.5f}")
+                file.write("\n")  # the row is finished: go to the next line
         else:
             writer = csv.writer(file)
             writer.writerow(headers)
             for label, line in zip(row_labels, rows):
-                writer.writerow([label] + [round(entry, 5) for entry in line])
+                # a word stays as it is, a number is rounded
+                writer.writerow([label] + [entry if isinstance(entry, str) else round(entry, 5) for entry in line])
