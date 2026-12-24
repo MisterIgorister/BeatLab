@@ -165,8 +165,11 @@ class AnalysisWindow(QWidget):
 
         self.interval_stats = metrics.interval_statistics(first_beats, values)
         mean, sd, cv, rmssd = self.interval_stats
-        self.interval_label.setText(f"Mean: {mean:.3f} s     SD: {sd:.3f} s     CV: {cv:.1f} %     "
-                                    f"RMSSD: {rmssd:.3f} s")
+        text = f"Mean: {mean:.3f} s     SD: {sd:.3f} s     CV: {cv:.1f} %     RMSSD: {rmssd:.3f} s"
+        gaps = [f"{i} to {i + 1}" for i in np.flatnonzero(self.beats.follows_gap)]
+        if gaps:  # an empty list counts as False
+            text += "\nNot used, because a beat was missed in between: " + ", ".join(gaps)  # \n = a new line
+        self.interval_label.setText(text)
 
     def build_beats_tab(self):
         """The page "Per beat": one table row per beat, and its three export buttons."""

@@ -91,7 +91,7 @@ def find_end(y, peak, next_minimum, threshold):
     return i
 
 
-def find_beats(x, y, peaks, k, rest_time=REST_TIME):
+def find_beats(x, y, peaks, k, rest_time):
     """The complete beats around the peaks; returns (beats, dropped).
 
     For every peak: the resting level and the noise are measured before its rise, and threshold = level + k x noise.
@@ -138,7 +138,8 @@ def find_beats(x, y, peaks, k, rest_time=REST_TIME):
     if len(kept_peaks) == 0:
         return None, dropped
     beats = Beats(onsets=np.array(onsets, dtype=int), peaks=np.array(kept_peaks, dtype=int),
-                  ends=np.array(ends, dtype=int), levels=np.array(levels, dtype=float))
+                  ends=np.array(ends, dtype=int), levels=np.array(levels, dtype=float),
+                  follows_gap=find_gaps(peaks, kept_peaks))
     return beats, dropped
 
 
@@ -157,4 +158,16 @@ def estimate_beats(x, y, prominence, k, rest_time):
     message = f"{len(beats)} beats"
     if dropped:  # an empty list counts as False
         message += f", {len(dropped)} left out (first: {dropped[0][0]:.1f} s, {dropped[0][1]})"
+        # sum counts the True values: how many intervals have a left-out peak inside
+        message += f", intervals not used: {np.sum(beats.follows_gap)}"
     return peaks, beats, dropped, message
+
+
+def find_gaps(peaks, kept_peaks):
+    """One True / False per kept beat: True when a peak was left out between this beat and the one before it."""
+    follows_gap = np.zeros(len(kept_peaks), dtype=bool)  # zeros as True / False: all False at the start
+    for i in range(1, len(kept_peaks)):  # from 1: there is no beat before the first one
+        previous, current = kept_peaks[i - 1], kept_peaks[i]
+        left_out = peaks[(peaks > previous) & (peaks < current)]  # the peaks between the two beats
+        follows_gap[i] = len(left_out) > 0  # True when there is at least one
+    return follows_gap

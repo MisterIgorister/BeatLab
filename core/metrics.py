@@ -163,8 +163,10 @@ def beat_intervals(x, beats, included):
     """
     values = np.diff(x[beats.onsets])  # diff: every onset time minus the one before it
     both_included = included[:-1] & included[1:]  # beat 1 and 2, beat 2 and 3, ...; & means "and"
-    first_beats = np.flatnonzero(both_included)  # the positions of all True values
-    return first_beats, values[both_included]
+    no_gap = ~beats.follows_gap[1:]  # ~ means "not": True when no beat was missed before beat 2, 3, ...
+    usable = both_included & no_gap
+    first_beats = np.flatnonzero(usable)  # the positions of all True values
+    return first_beats, values[usable]
 
 
 def interval_statistics(first_beats, values):

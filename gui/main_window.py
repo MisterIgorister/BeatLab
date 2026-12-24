@@ -8,9 +8,9 @@ import os
 import numpy as np
 import qtawesome as qta
 from PyQt5.QtGui import QIcon
-from PyQt5.QtWidgets import (QAction, QDockWidget, QDoubleSpinBox, QFileDialog, QHBoxLayout, QInputDialog, QLabel,
+from PyQt5.QtWidgets import (QAction, QDockWidget, QDoubleSpinBox, QFileDialog, QInputDialog, QLabel,
                              QMainWindow, QMessageBox, QPushButton, QRadioButton, QSpinBox, QVBoxLayout, QWidget,
-                             QGroupBox, QScrollArea, QListWidget)
+                             QGroupBox, QListWidget, QScrollArea)
 from PyQt5.QtCore import QSettings, QSize, Qt, QTimer
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 
@@ -69,24 +69,6 @@ class MainWindow(QMainWindow):
         # ---- plot
         self.canvas = PlotCanvas(parent=self)
         self.toolbar = NavigationToolbar(self.canvas, self)  # zoom / pan / save buttons of Matplotlib
-        # ---- file
-        self.load_data_button = QPushButton("Load Data", self)
-        self.data_format_button = QPushButton("Data Format", self)
-        self.restart_button = QPushButton("Restart", self)
-        # ---- processing: one button per step
-        self.normalise_button = QPushButton("Normalise to zero", self)
-        self.baseline_button = QPushButton("Remove background", self)
-        self.extrema_button = QPushButton("Apply beats", self)
-        self.calibrate_button = QPushButton("Calibrate", self)
-        self.savgol_button = QPushButton("Savitzky–Golay filter", self)
-        self.undo_button = QPushButton("Undo", self)
-        self.redo_button = QPushButton("Redo", self)
-        self.reset_button = QPushButton("Reset processing", self)
-        # ---- results and export
-        self.analyse_data_button = QPushButton("Analyse Data", self)
-        self.export_as_txt_button = QPushButton("Export data as txt", self)
-        self.export_as_csv_button = QPushButton("Export data as csv", self)
-        self.export_excel_button = QPushButton("Export data as Excel", self)
         # ---- settings
         self.order_spin = QSpinBox(self)
         self.order_spin.setRange(0, 20)  # the smallest and the largest order
@@ -96,10 +78,9 @@ class MainWindow(QMainWindow):
         self.order_spin.lineEdit().setReadOnly(True)
         self.prominence_spin = QDoubleSpinBox(self)
         self.prominence_spin.setDecimals(3)  # three digits after the decimal point
-        self.prominence_spin.setRange(0.001, 1000000)
-        self.prominence_spin.setValue(1)
-        # small steps for small numbers, big steps for big numbers (100 -> 110, but 1.0 -> 1.1)
-        self.prominence_spin.setStepType(QDoubleSpinBox.AdaptiveDecimalStepType)
+        self.prominence_spin.setRange(0, 1000000)
+        self.prominence_spin.setValue(0)  # 0 = not chosen yet: the user types a value or clicks Suggest
+        self.prominence_spin.setSingleStep(0.1)  # one click on the arrow: 3.0 -> 3.1
         self.suggest_button = QPushButton("Suggest", self)
         self.k_spin = QDoubleSpinBox(self)
         self.k_spin.setDecimals(1)  # one digit after the decimal point: 3.0, 3.5 ...
@@ -128,13 +109,10 @@ class MainWindow(QMainWindow):
         self.log_list.setFocusPolicy(Qt.NoFocus)  # the list is only for reading
         self.info_label = QLabel("No recording loaded", self)
 
-        # a list of pairs: (menu item, its button)
-        self.linked_actions = []
-
         self.init_ui()
 
     def init_ui(self):
-        """Side panel on the left, plot on the right; starting enabled / disabled state; button connections."""
+        """Plot in the middle, Settings on the right, log at the bottom, menus and tool bar at the top."""
         self.setGeometry(300, 150, 1300, 750)  # x, y, width, height on the screen
         self.setWindowTitle("CardioMyoLyser")
         self.setAcceptDrops(True)  # files can be dragged into the window
@@ -144,12 +122,8 @@ class MainWindow(QMainWindow):
         plot_column.addWidget(self.toolbar)
         plot_column.addWidget(self.canvas)
 
-        main_row = QHBoxLayout()
-        main_row.addWidget(self.build_side_panel())
-        main_row.addLayout(plot_column, 1)          # 1 = the plot takes all the remaining width
-
         central_widget = QWidget()
-        central_widget.setLayout(main_row)
+        central_widget.setLayout(plot_column)
         self.setCentralWidget(central_widget)
 
         self.build_settings_panel()
@@ -157,34 +131,14 @@ class MainWindow(QMainWindow):
         self.build_menu_bar()
         self.build_action_bar()  # after the menus, because it uses their actions
 
-        # before a file is loaded there is nothing to process, filter or export
-        self.savgol_button.setDisabled(True)
-        self.export_as_txt_button.setDisabled(True)
-        self.export_as_csv_button.setDisabled(True)
-        self.export_excel_button.setDisabled(True)
-        self.update_step_buttons()  # last: the menus copy the final state of the buttons
+        self.update_step_buttons()  # after the menus: before a file is loaded, most actions are grey
 
         self.canvas.draw_template()
 
-        # signal -> slot: when the button is clicked, the method is called
-        self.load_data_button.clicked.connect(self.load_data)
-        self.data_format_button.clicked.connect(self.show_data_format)
-        self.restart_button.clicked.connect(self.restart)
+        # signal -> slot: when something happens in Settings, the method is called
         # "clicked" comes only from the user; setChecked() in our code doesn't send it
         self.radio_d.clicked.connect(self.change_mode)
         self.radio_f.clicked.connect(self.change_mode)
-        self.normalise_button.clicked.connect(self.normalise_to_zero)
-        self.baseline_button.clicked.connect(self.remove_background)
-        self.extrema_button.clicked.connect(self.apply_beats)
-        self.calibrate_button.clicked.connect(self.calibrate)
-        self.savgol_button.clicked.connect(self.apply_savgol)
-        self.analyse_data_button.clicked.connect(self.analyse_data)
-        self.export_as_txt_button.clicked.connect(lambda: self.export_data("txt"))
-        self.export_as_csv_button.clicked.connect(lambda: self.export_data("csv"))
-        self.export_excel_button.clicked.connect(self.export_excel)
-        self.undo_button.clicked.connect(self.undo)
-        self.redo_button.clicked.connect(self.redo)
-        self.reset_button.clicked.connect(self.reset_processing)
         self.suggest_button.clicked.connect(self.suggest_prominence)
         # Enter in the box: the cursor leaves the box, so Ctrl+Z works for our Undo again
         self.prominence_spin.lineEdit().returnPressed.connect(self.setFocus)
@@ -196,28 +150,6 @@ class MainWindow(QMainWindow):
         self.prominence_spin.valueChanged.connect(self.beat_settings_changed)
         self.k_spin.valueChanged.connect(self.beat_settings_changed)
         self.rest_spin.valueChanged.connect(self.beat_settings_changed)
-
-    def build_side_panel(self):
-        """Put all groups of buttons under each other and return them inside a scroll area."""
-        panel = QWidget()
-        panel_layout = QVBoxLayout(panel)
-        panel_layout.addWidget(self.make_group("File", [
-            self.load_data_button, self.data_format_button, self.restart_button]))
-        panel_layout.addWidget(self.make_group("Processing", [
-            self.normalise_button, self.baseline_button, self.extrema_button, self.calibrate_button,
-            self.savgol_button, self.undo_button, self.redo_button, self.reset_button]))
-        panel_layout.addWidget(self.make_group("Results", [
-            self.analyse_data_button]))
-        panel_layout.addWidget(self.make_group("Export", [
-            self.export_as_txt_button, self.export_as_csv_button, self.export_excel_button]))
-        panel_layout.addStretch(1)                  # empty space at the bottom, so the groups stay at the top
-
-        scroll = QScrollArea()
-        scroll.setWidget(panel)
-        scroll.setWidgetResizable(True)             # the panel follows the width of the scroll area
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)      # scroll only up and down
-        scroll.setFixedWidth(270)
-        return scroll
 
     def build_settings_panel(self):
         """Create the panel on the right with the settings of the processing steps."""
@@ -239,7 +171,13 @@ class MainWindow(QMainWindow):
         panel_layout.addStretch(1)  # empty space at the bottom
 
         dock = QDockWidget("Settings", self)  # the text is the title of the panel
-        dock.setWidget(panel)  # put our panel inside
+        scroll = QScrollArea()  # on a small screen the panel can be scrolled
+        scroll.setWidget(panel)
+        scroll.setWidgetResizable(True)  # the panel follows the width of the scroll area
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)  # scroll only up and down
+        # as wide as the panel needs, plus some space for the scroll bar
+        scroll.setMinimumWidth(panel.sizeHint().width() + 25)
+        dock.setWidget(scroll)  # put our panel inside
         dock.setFeatures(QDockWidget.NoDockWidgetFeatures)  # it can't be moved, closed or detached
         self.addDockWidget(Qt.RightDockWidgetArea, dock)  # attach it to the right edge
 
@@ -277,35 +215,53 @@ class MainWindow(QMainWindow):
             box_layout.addWidget(widget)
         return box
 
-    def make_action(self, text, button, shortcut=None):
-        """Create a menu item that does the same as the given button; the shortcut is optional."""
+    def make_action(self, text, method, shortcut=None):
+        """Create an item for the menus and the tool bar; choosing it calls the given method."""
         action = QAction(text, self)
-        # choosing the menu item "presses" the button (no brackets after click: we pass the function itself)
-        action.triggered.connect(button.click)
+        # no brackets after method: we pass the method itself, Qt calls it later
+        action.triggered.connect(method)
         # only some actions have a shortcut, for example "Ctrl+O"
         if shortcut is not None:
             action.setShortcut(shortcut)
-        # remember the pair, so update_actions() can find it later
-        self.linked_actions.append((action, button))
         return action
 
     def update_step_buttons(self):
-        """Enable only the button of the next step; all the other step buttons are disabled."""
-        self.normalise_button.setEnabled(self.next_step == NORMALISE)
-        self.baseline_button.setEnabled(self.next_step == BASELINE)
-        self.extrema_button.setEnabled(self.can_apply_beats())
+        """Make every action active or grey; it has the same state in the menu and in the tool bar."""
+        # next_step is None only when no file is loaded
+        file_open = self.next_step is not None
+
+        # file: a new recording can be loaded only when none is open; exporting is the opposite
+        self.load_action.setEnabled(not file_open)
+        self.recent_menu.setEnabled(not file_open and not self.recent_menu.isEmpty())
+        self.export_txt_action.setEnabled(file_open)
+        self.export_csv_action.setEnabled(file_open)
+        self.export_excel_action.setEnabled(file_open)
+
+        # processing: only the next step is active
+        self.normalise_action.setEnabled(self.next_step == NORMALISE)
+        self.baseline_action.setEnabled(self.next_step == BASELINE)
+        self.extrema_action.setEnabled(self.can_apply_beats())
+        self.calibrate_action.setEnabled(self.next_step == CALIBRATE)
+        self.savgol_action.setEnabled(self.can_filter())
+        self.analyse_action.setEnabled(self.next_step == ANALYSE)
+
+        self.undo_action.setEnabled(len(self.history) > 0)
+        self.redo_action.setEnabled(len(self.redo_list) > 0)
+        self.reset_action.setEnabled(file_open)
+
+        # settings
         self.suggest_button.setEnabled(self.beat_step_reached())
-        self.calibrate_button.setEnabled(self.next_step == CALIBRATE)
-        self.analyse_data_button.setEnabled(self.next_step == ANALYSE)
         # the mode can be changed only when a recording is open and no step was done yet
-        mode_can_change = self.next_step is not None and len(self.done_steps) == 0
+        mode_can_change = file_open and len(self.done_steps) == 0
         self.radio_d.setEnabled(mode_can_change)
         self.radio_f.setEnabled(mode_can_change)
-        self.undo_button.setEnabled(len(self.history) > 0)
-        self.redo_button.setEnabled(len(self.redo_list) > 0)
-        # next_step is None only when no file is loaded, and then there is nothing to reset
-        self.reset_button.setEnabled(self.next_step is not None)
-        self.update_actions()  # the menu items copy the state of the buttons
+
+    def can_filter(self):
+        """True when the filter can be used: only once, and only before the beats are applied."""
+        if self.next_step is None or self.beats is not None:  # no recording, or the beats are already applied
+            return False
+        step_names = [name for name, values in self.done_steps]
+        return "Savitzky-Golay filter" not in step_names
 
     def plot_data(self):
         """Redraw the whole signal, the applied beats (filled markers) and the preview of new beats (empty markers)."""
@@ -336,7 +292,8 @@ class MainWindow(QMainWindow):
         preview = self.get_preview()
         if preview is not None:
             peaks, beats, dropped, message = preview  # take the four items apart
-            self.plot_points(peaks, "o", "green", "Peaks (preview)", filled=False)
+            if len(peaks) > 0:
+                self.plot_points(peaks, "o", "green", "Peaks (preview)", filled=False)
             if beats is not None:
                 self.plot_points(beats.onsets, "^", "orange", "Onsets (preview)", filled=False)
                 self.plot_points(beats.ends, "v", "purple", "Ends (preview)", filled=False)
@@ -374,7 +331,7 @@ class MainWindow(QMainWindow):
         """Read a file and show it; an exported file opens at the step where it was saved."""
         # a file can be dropped at any time, so check first that nothing is open
         if self.next_step is not None:
-            self.show_error("A recording is already open. Click Restart first.")
+            self.show_error("A recording is already open. Choose Restart in the File menu first.")
             return
 
         try:
@@ -406,10 +363,14 @@ class MainWindow(QMainWindow):
             levels = np.array(info["levels"], dtype=float)
             if len(levels) == 0:  # an older file without levels: take the signal at the onsets instead
                 levels = self.y_data[onsets]
+            gaps = np.array(info["gaps"], dtype=bool)  # 1 becomes True, 0 becomes False
+            if len(gaps) == 0:  # an older file without gaps: all are False
+                gaps = np.zeros(len(onsets), dtype=bool)
             self.beats = Beats(onsets=onsets,
                                peaks=np.array(info["peaks"], dtype=int),
                                ends=np.array(info["ends"], dtype=int),
-                               levels=levels)
+                               levels=levels,
+                               follows_gap=gaps)
             # the boxes show the values these beats were found with; this happens before next_step is set,
             # so the boxes don't draw a preview yet
             self.set_beat_boxes()
@@ -420,16 +381,6 @@ class MainWindow(QMainWindow):
         opened_name = os.path.basename(file_path)  # only the name, without the folders
         self.file_name = info["file"] or opened_name  # "or": if the first one is empty, take the second
         self.info_label.setText(f"{opened_name}  |  {len(self.x_data)} points")
-
-        # the buttons
-        self.load_data_button.setDisabled(True)
-        self.export_as_txt_button.setEnabled(True)
-        self.export_as_csv_button.setEnabled(True)
-        self.export_excel_button.setEnabled(True)
-        # the filter can be used only once, and only before the beats are applied
-        step_names = [name for name, values in self.done_steps]
-        filter_used = "Savitzky-Golay filter" in step_names
-        self.savgol_button.setEnabled(not filter_used and self.beats is None)
 
         self.add_recent_file(file_path)
         self.loaded_state = self.get_state()  # photograph of the recording just after loading
@@ -523,6 +474,8 @@ class MainWindow(QMainWindow):
         if self.beats is not None and settings == self.beat_settings:  # already applied
             return None
         prominence, k, rest_time = settings  # take the tuple apart
+        if prominence == 0:  # not chosen yet: no peaks, no beats, only a message
+            return np.array([], dtype=int), None, [], "Set the prominence or click Suggest."
         return detection.estimate_beats(self.x_data, self.y_data, prominence, k, rest_time)
 
     def beat_settings_changed(self):
@@ -532,8 +485,7 @@ class MainWindow(QMainWindow):
         if self.get_preview() is None:  # the boxes are back at the applied values
             self.statusBar().clearMessage()  # the old "Preview: ..." text would be wrong now
         self.plot_data()
-        self.extrema_button.setEnabled(self.can_apply_beats())
-        self.update_actions()  # "Apply beats" in the menu follows the button
+        self.extrema_action.setEnabled(self.can_apply_beats())
 
     def apply_beats(self):
         """Keep the beats of the preview; they replace the beats applied before (if there were any)."""
@@ -547,7 +499,6 @@ class MainWindow(QMainWindow):
 
         self.save_state(before)  # the step is finished, so keep the photograph
         self.add_step("Find beats", {"prominence": prominence, "k": k, "rest window": rest_time})
-        self.savgol_button.setDisabled(True)  # filtering now would move the found beats
         if self.next_step == EXTREMA:  # the first time; later the next step stays as it is
             if self.radio_f.isChecked():  # data loaded as force: no calibration needed
                 self.next_step = ANALYSE
@@ -593,8 +544,6 @@ class MainWindow(QMainWindow):
         self.save_state(before)  # the step is finished, so keep the photograph
         self.add_step("Remove background", {"polynomial order": poly_order})
         self.next_step = EXTREMA
-        # a good first prominence for the new signal; with the starting value 1 the noise would count as beats
-        self.prominence_spin.setValue(detection.suggest_prominence(self.y_data))
         self.plot_data()  # draws the signal and the first preview
         self.update_step_buttons()
 
@@ -619,14 +568,12 @@ class MainWindow(QMainWindow):
         self.plot_data()
         self.save_state(before)  # the step is finished, so keep the photograph
         self.add_step("Savitzky-Golay filter", {"window length": window_length, "polynomial order": poly_order})
-        self.savgol_button.setDisabled(True)  # the filter can be used only once
-        self.update_step_buttons()  # makes Undo active and updates the menus
+        self.update_step_buttons()  # makes Undo active and the filter grey
         self.show_baseline_preview()  # the signal has changed, so its background has too
 
     def analyse_data(self):
         """Open the analysis window for the current signal and beats."""
-        self.analyse_data_button.setDisabled(True)
-        self.update_actions()  # "Analyse data" in the menu goes grey too
+        self.analyse_action.setDisabled(True)  # grey as long as the analysis window is open
         self.analysis_window = AnalysisWindow(
             x_data=self.x_data,
             y_data=self.y_data,
@@ -636,7 +583,7 @@ class MainWindow(QMainWindow):
             steps_rows=self.get_steps_rows(),
         )
         self.analysis_window.show()
-        # when the analysis window closes, "Analyse Data" can be pressed again
+        # when the analysis window closes, "Analyse data" can be chosen again
         self.analysis_window.analysis_closed.connect(self.update_step_buttons)
 
     def export_data(self, file_format):
@@ -683,7 +630,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Saved: " + file_path, 8000)
 
     def restart(self):
-        """Go back to the starting state: no data, only "Load Data" available."""
+        """Go back to the starting state: no data, only "Load data" available."""
         self.x_data = np.array([])
         self.y_data = np.array([])
         self.beats = None
@@ -692,15 +639,11 @@ class MainWindow(QMainWindow):
         self.history.clear()  # no recording: nothing left to undo
         self.redo_list.clear()  # ... or to redo
         self.next_step = None
+        self.prominence_spin.setValue(0)  # the next recording needs its own prominence
         self.done_steps.clear()  # no recording: no finished steps
         self.update_log()
         self.file_name = ""
         self.info_label.setText("No recording loaded")
-        self.load_data_button.setEnabled(True)
-        self.savgol_button.setDisabled(True)
-        self.export_as_csv_button.setDisabled(True)
-        self.export_as_txt_button.setDisabled(True)
-        self.export_excel_button.setDisabled(True)
         self.update_step_buttons()
         self.canvas.axis.clear()
         self.canvas.draw_template()
@@ -715,7 +658,6 @@ class MainWindow(QMainWindow):
             "beat_settings": self.beat_settings,
             "next_step": self.next_step,
             "force_mode": self.radio_f.isChecked(),  # True = Force, False = Deflection
-            "filter_available": self.savgol_button.isEnabled(),  # can the filter still be used?
             "done_steps": self.done_steps.copy(),  # the lines of the processing log
         }
 
@@ -740,8 +682,6 @@ class MainWindow(QMainWindow):
         else:
             self.radio_d.setChecked(True)
 
-        # the buttons
-        self.savgol_button.setEnabled(state["filter_available"])
         self.update_step_buttons()
 
         self.plot_data()  # the signal, the applied beats and the preview
@@ -776,15 +716,19 @@ class MainWindow(QMainWindow):
         # menuBar() already exists in every QMainWindow; "&File" means that Alt+F opens the menu
         file_menu = self.menuBar().addMenu("&File")
         # self. keeps the action, so the tool bar can use it too
-        self.load_action = self.make_action("Load data...", self.load_data_button, "Ctrl+O")
+        self.load_action = self.make_action("Load data...", self.load_data, "Ctrl+O")
         file_menu.addAction(self.load_action)
         self.recent_menu = file_menu.addMenu("Open recent")  # a menu inside a menu
         self.update_recent_menu()
-        file_menu.addAction(self.make_action("Restart", self.restart_button))
+        file_menu.addAction(self.make_action("Restart", self.restart))
         file_menu.addSeparator()  # a thin line between groups of items
-        file_menu.addAction(self.make_action("Export data as txt...", self.export_as_txt_button))
-        file_menu.addAction(self.make_action("Export data as csv...", self.export_as_csv_button))
-        file_menu.addAction(self.make_action("Export data as Excel...", self.export_excel_button))
+        # lambda: a small function without a name; it keeps "txt" ready until the item is chosen
+        self.export_txt_action = self.make_action("Export data as txt...", lambda: self.export_data("txt"))
+        self.export_csv_action = self.make_action("Export data as csv...", lambda: self.export_data("csv"))
+        self.export_excel_action = self.make_action("Export data as Excel...", self.export_excel)
+        file_menu.addAction(self.export_txt_action)
+        file_menu.addAction(self.export_csv_action)
+        file_menu.addAction(self.export_excel_action)
         file_menu.addSeparator()
         quit_action = QAction("Quit", self)
         quit_action.setShortcut("Ctrl+Q")
@@ -795,15 +739,15 @@ class MainWindow(QMainWindow):
         process_menu = self.menuBar().addMenu("&Process")
 
         # first create the actions and keep them in variables ...
-        self.normalise_action = self.make_action("Normalise to zero", self.normalise_button)
-        self.baseline_action = self.make_action("Remove background", self.baseline_button)
-        self.extrema_action = self.make_action("Apply beats", self.extrema_button)
-        self.calibrate_action = self.make_action("Calibrate...", self.calibrate_button)
-        self.savgol_action = self.make_action("Savitzky–Golay filter", self.savgol_button)
-        self.undo_action = self.make_action("Undo", self.undo_button, "Ctrl+Z")
-        self.redo_action = self.make_action("Redo", self.redo_button, "Ctrl+Y")
-        self.reset_action = self.make_action("Reset processing", self.reset_button)
-        self.analyse_action = self.make_action("Analyse data", self.analyse_data_button)
+        self.normalise_action = self.make_action("Normalise to zero", self.normalise_to_zero)
+        self.baseline_action = self.make_action("Remove background", self.remove_background)
+        self.extrema_action = self.make_action("Apply beats", self.apply_beats)
+        self.calibrate_action = self.make_action("Calibrate...", self.calibrate)
+        self.savgol_action = self.make_action("Savitzky–Golay filter", self.apply_savgol)
+        self.undo_action = self.make_action("Undo", self.undo, "Ctrl+Z")
+        self.redo_action = self.make_action("Redo", self.redo, "Ctrl+Y")
+        self.reset_action = self.make_action("Reset processing", self.reset_processing)
+        self.analyse_action = self.make_action("Analyse data", self.analyse_data)
 
         # ... then put them into the menu
         process_menu.addAction(self.normalise_action)
@@ -820,7 +764,7 @@ class MainWindow(QMainWindow):
 
         # The ampersand makes H a keyboard shortcut (Alt + H) for the menu
         help_menu = self.menuBar().addMenu("&Help")
-        help_menu.addAction(self.make_action("Data format", self.data_format_button))
+        help_menu.addAction(self.make_action("Data format", self.show_data_format))
         # Create an "About" menu action, connect it to the show_about method, and add it to the Help menu
         about_action = QAction("About", self)
         about_action.triggered.connect(self.show_about)
@@ -860,6 +804,12 @@ class MainWindow(QMainWindow):
                       "Reset processing: go back to the signal as it was after loading")
         self.set_icon(self.analyse_action, "mdi6.chart-box", green,
                       "Analyse data: open the window with the results")
+        self.set_icon(self.export_txt_action, "mdi6.file-document-outline", blue,
+                      "Export data as txt: save the signal as a text file")
+        self.set_icon(self.export_csv_action, "mdi6.file-delimited-outline", blue,
+                      "Export data as csv: save the signal as a csv file")
+        self.set_icon(self.export_excel_action, "mdi6.file-excel-outline", green,
+                      "Export data as Excel: save the signal as an Excel file")
 
     def build_action_bar(self):
         """Create the tool bar under the menus. It uses the same actions as the menus."""
@@ -881,12 +831,10 @@ class MainWindow(QMainWindow):
         action_bar.addAction(self.reset_action)
         action_bar.addSeparator()
         action_bar.addAction(self.analyse_action)
-
-    def update_actions(self):
-        """Give every menu item the same state (active or grey) as its button."""
-        for action, button in self.linked_actions:
-            action.setEnabled(button.isEnabled())
-        self.recent_menu.setEnabled(self.load_data_button.isEnabled() and not self.recent_menu.isEmpty())
+        action_bar.addSeparator()
+        action_bar.addAction(self.export_txt_action)
+        action_bar.addAction(self.export_csv_action)
+        action_bar.addAction(self.export_excel_action)
 
     def show_about(self):
         """Show who made the program and what it is for."""

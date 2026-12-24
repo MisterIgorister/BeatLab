@@ -31,6 +31,8 @@ def info_lines(file_name, mode, next_step, steps, beats):
         lines.append("# peaks: " + " ".join(str(index) for index in beats.peaks))
         lines.append("# ends: " + " ".join(str(index) for index in beats.ends))
         lines.append("# levels: " + " ".join(str(level) for level in beats.levels))
+        # int() turns True into 1 and False into 0
+        lines.append("# gaps: " + " ".join(str(int(gap)) for gap in beats.follows_gap))
     return lines
 
 
@@ -55,7 +57,7 @@ def read_info(lines, number_of_points):
     """
     # these values stay when the file is an ordinary recording
     info = {"file": "", "mode": "", "next step": "normalise", "steps": [],
-            "onsets": [], "peaks": [], "ends": [], "levels": []}
+            "onsets": [], "peaks": [], "ends": [], "levels": [], "gaps": []}
     if len(lines) == 0 or lines[0] != "# CardioMyoLyser":
         return info
 
@@ -65,7 +67,7 @@ def read_info(lines, number_of_points):
             key, _, value = line[2:].partition(": ")  # line[2:] = the line without "# "
             if key == "step":
                 info["steps"].append(read_step(value))
-            elif key in ("onsets", "peaks", "ends"):
+            elif key in ("onsets", "peaks", "ends", "gaps"):
                 info[key] = [int(word) for word in value.split()]
             elif key == "levels":
                 info["levels"] = [float(word) for word in value.split()]  # heights, so decimal numbers
@@ -93,6 +95,8 @@ def read_info(lines, number_of_points):
     # files saved before the levels existed have none (length 0); that is fine too
     if len(info["levels"]) not in (0, len(info["peaks"])):
         raise ValueError("The levels in the file don't fit its beats.")
+    if len(info["gaps"]) not in (0, len(info["peaks"])):  # 0: an older file without gaps
+        raise ValueError("The gaps in the file don't fit its beats.")
     if max(info["onsets"] + info["peaks"] + info["ends"], default=0) >= number_of_points:
         raise ValueError("The beats in the file don't fit its signal.")
     return info

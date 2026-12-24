@@ -18,6 +18,7 @@ class Beats:
     peaks: np.ndarray
     ends: np.ndarray
     levels: np.ndarray
+    follows_gap: np.ndarray  # True when a beat was missed just before this one
 
     def __len__(self):
         """The number of beats, so len(beats) works like len() of a list."""
@@ -29,14 +30,16 @@ class Beats:
         Without .copy() the new object would share the arrays with the old one,
         and a change in one would change the other too.
         """
-        return Beats(self.onsets.copy(), self.peaks.copy(), self.ends.copy(), self.levels.copy())
+        return Beats(self.onsets.copy(), self.peaks.copy(), self.ends.copy(), self.levels.copy(),
+                     self.follows_gap.copy())
 
     def scaled(self, factor):
         """A new Beats for a signal that was multiplied by factor (calibration).
 
         The positions stay the same; only the levels are heights, so only they are multiplied.
         """
-        return Beats(self.onsets.copy(), self.peaks.copy(), self.ends.copy(), self.levels * factor)
+        return Beats(self.onsets.copy(), self.peaks.copy(), self.ends.copy(), self.levels * factor,
+                     self.follows_gap.copy())
 
     def same_as(self, other):
         """True when the other Beats has the same onsets, peaks, ends and levels.
@@ -45,5 +48,6 @@ class Beats:
         """
         return (np.array_equal(self.onsets, other.onsets) and np.array_equal(self.peaks, other.peaks)
                 and np.array_equal(self.ends, other.ends)
+                and np.array_equal(self.follows_gap, other.follows_gap)
                 # allclose: "almost equal", because decimal numbers can differ in the last digit
                 and np.allclose(self.levels, other.levels))

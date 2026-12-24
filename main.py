@@ -41,7 +41,7 @@ Wartość kalibracji może być różna dla różnych pomiarów, w zależności 
 
 Licencja:
 ----------
-Oprogramowanie stworzone na potrzeby pracy licencjackiej. Do użytku akademickiego i badawczego.
+Oprogramowanie stworzone letna potrzeby pracy licencjackiej. Do użytku akademickiego i badawczego.
 
 ---------
 
