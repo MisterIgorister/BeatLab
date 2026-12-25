@@ -28,28 +28,30 @@ def amplitude(y, beats):
 
 
 def rise_time(x, beats):
-    """From the onset to the peak of each beat [s]."""
-    return x[beats.peaks] - x[beats.onsets]
+    """From the onset to the peak of each beat [s]; NaN when the start is hidden."""
+    return np.where(beats.cut_start, np.nan, x[beats.peaks] - x[beats.onsets])
 
 
 def fall_time(x, beats):
-    """From the peak to the end of each beat [s]."""
-    return x[beats.ends] - x[beats.peaks]
+    """From the peak to the end of each beat [s]; NaN for a beat that was cut off."""
+    # where(condition, a, b): takes a where the condition is True, and b where it is False
+    return np.where(beats.cut_off, np.nan, x[beats.ends] - x[beats.peaks])
 
 
 def duration(x, beats):
-    """From the onset to the end of each beat [s]."""
-    return x[beats.ends] - x[beats.onsets]
+    """From the onset to the end of each beat [s]; NaN when the start or the end is hidden."""
+    return np.where(beats.cut_off | beats.cut_start, np.nan, x[beats.ends] - x[beats.onsets])  # | means "or"
 
 
 def area_under_curve(x, y, beats):
     """Area under each beat (trapezoid rule), from its onset to its end; measured down to its resting level.
 
-    [onset:end + 1]: the + 1 takes the end point itself too.
+    [onset:end + 1]: the + 1 takes the end point itself too. NaN when the start or the end is hidden.
     """
     # zip gives the onset, the end and the level of beat 1, then of beat 2, ...
-    return np.array([trapezoid(y[onset:end + 1] - level, x[onset:end + 1])
-                     for onset, end, level in zip(beats.onsets, beats.ends, beats.levels)])
+    areas = np.array([trapezoid(y[onset:end + 1] - level, x[onset:end + 1])
+                      for onset, end, level in zip(beats.onsets, beats.ends, beats.levels)])
+    return np.where(beats.cut_off | beats.cut_start, np.nan, areas)
 
 
 def rise_slope(x, y, beats):
@@ -91,21 +93,25 @@ def last_points(y, beats):
 def relaxation_time(x, y, beats, fraction):
     """The time from each peak until the signal has fallen by this fraction of the amplitude [s].
 
-    fraction = 0.5 gives T50, fraction = 0.9 gives T90. NaN when the signal doesn't fall that far.
+    fraction = 0.5 gives T50, fraction = 0.9 gives T90. NaN when the signal doesn't fall that far
+    or when the beat was cut off.
     """
     heights = y[beats.peaks] - fraction * amplitude(y, beats)
     times = [time_after_peak(x, y, peak, last, height)
              for peak, last, height in zip(beats.peaks, last_points(y, beats), heights)]
-    return np.array(times) - x[beats.peaks]
+    return np.where(beats.cut_off, np.nan, np.array(times) - x[beats.peaks])
 
 def fwhm(x, y, beats):
-    """Full width at half maximum: how long each beat stays above half of its height [s]."""
+    """Full width at half maximum: how long each beat stays above half of its height [s].
+
+    NaN when the start or the end is hidden.
+    """
     heights = beats.levels + 0.5 * amplitude(y, beats)
     starts = [time_before_peak(x, y, onset, peak, height)
               for onset, peak, height in zip(beats.onsets, beats.peaks, heights)]
     ends = [time_after_peak(x, y, peak, last, height)
             for peak, last, height in zip(beats.peaks, last_points(y, beats), heights)]
-    return np.array(ends) - np.array(starts)
+    return np.where(beats.cut_off | beats.cut_start, np.nan, np.array(ends) - np.array(starts))
 
 def per_beat_metrics(x, y, beats):
     """A table with one row per beat and one column per METRICS entry (in that order)."""
@@ -143,10 +149,10 @@ def find_outliers(x, per_beat):
     for name in OUTLIER_METRICS:
         column = METRICS.index(name)
         values = per_beat[:, column]  # this metric of all beats
-        median = np.median(values)
+        median = np.nanmedian(values)  # nanmedian: the median without the NaN values
         distances = np.abs(values - median)  # how far every beat is from the median
         # the median distance (MAD); 1.4826 * MAD is about the SD, but one odd beat can't make it big
-        normal_difference = 1.4826 * np.median(distances)
+        normal_difference = 1.4826 * np.nanmedian(distances)
 
         too_far = distances > OUTLIER_LIMIT * normal_difference
         big_enough = distances > MIN_DIFFERENCE * abs(median)

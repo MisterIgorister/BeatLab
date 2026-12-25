@@ -14,10 +14,11 @@ def step_text(step):
     return name + ": " + ", ".join(parts)  # join puts a comma between the parts
 
 
-def info_lines(file_name, mode, next_step, steps, beats):
+def info_lines(file_name, mode, next_step, steps, beats, glitches):
     """The lines for the top of an exported file; every line starts with "#".
 
     beats  the applied Beats, or None when no beats were applied yet.
+    glitches  indices of the peaks that the user marked as glitches.
     """
     lines = ["# CardioMyoLyser",
              f"# file: {file_name}",
@@ -33,6 +34,9 @@ def info_lines(file_name, mode, next_step, steps, beats):
         lines.append("# levels: " + " ".join(str(level) for level in beats.levels))
         # int() turns True into 1 and False into 0
         lines.append("# gaps: " + " ".join(str(int(gap)) for gap in beats.follows_gap))
+        lines.append("# cut off: " + " ".join(str(int(cut)) for cut in beats.cut_off))
+        lines.append("# cut start: " + " ".join(str(int(cut)) for cut in beats.cut_start))
+        lines.append("# glitches: " + " ".join(str(index) for index in glitches))
     return lines
 
 
@@ -57,7 +61,8 @@ def read_info(lines, number_of_points):
     """
     # these values stay when the file is an ordinary recording
     info = {"file": "", "mode": "", "next step": "normalise", "steps": [],
-            "onsets": [], "peaks": [], "ends": [], "levels": [], "gaps": []}
+            "onsets": [], "peaks": [], "ends": [], "levels": [], "gaps": [], "cut off": [],
+            "glitches": [], "cut start": []}
     if len(lines) == 0 or lines[0] != "# CardioMyoLyser":
         return info
 
@@ -67,7 +72,7 @@ def read_info(lines, number_of_points):
             key, _, value = line[2:].partition(": ")  # line[2:] = the line without "# "
             if key == "step":
                 info["steps"].append(read_step(value))
-            elif key in ("onsets", "peaks", "ends", "gaps"):
+            elif key in ("onsets", "peaks", "ends", "gaps", "cut off", "cut start", "glitches"):
                 info[key] = [int(word) for word in value.split()]
             elif key == "levels":
                 info["levels"] = [float(word) for word in value.split()]  # heights, so decimal numbers
@@ -97,7 +102,12 @@ def read_info(lines, number_of_points):
         raise ValueError("The levels in the file don't fit its beats.")
     if len(info["gaps"]) not in (0, len(info["peaks"])):  # 0: an older file without gaps
         raise ValueError("The gaps in the file don't fit its beats.")
-    if max(info["onsets"] + info["peaks"] + info["ends"], default=0) >= number_of_points:
+    if len(info["cut off"]) not in (0, len(info["peaks"])):  # 0: an older file without this line
+        raise ValueError("The cut-off beats in the file don't fit its beats.")
+    if len(info["cut start"]) not in (0, len(info["peaks"])):
+        raise ValueError("The hidden starts in the file don't fit its beats.")
+    positions = info["onsets"] + info["peaks"] + info["ends"] + info["glitches"]
+    if max(positions, default=0) >= number_of_points:
         raise ValueError("The beats in the file don't fit its signal.")
     return info
 

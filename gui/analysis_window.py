@@ -29,10 +29,11 @@ class AnalysisWindow(QWidget):
     analysis_closed = pyqtSignal()      # sent to the main window when this window is closed
 
     def __init__(self, x_data, y_data, beats, unit="nN",
-                 file_name="", steps_rows=()):
+                 file_name="", steps_rows=(), glitch_times=()):
         """Keep the data, calculate all results, create the widgets, then build the layout in init_ui().
 
         unit  "nN" (calibrated, Force mode) or "nm" (Deflection mode), used in the column titles.
+        glitch_times  the times [s] of the peaks that the user marked as glitches.
         file_name, steps_rows  the name of the recording and its finished steps, for the Excel file.
         """
         super().__init__()
@@ -41,7 +42,9 @@ class AnalysisWindow(QWidget):
         self.file_name = file_name  # the name of the recording
         self.steps_rows = steps_rows  # the finished steps, for the Excel file
 
+        self.glitch_times = glitch_times
         self.freq_label = QLabel("", self)
+        self.freq_label.setWordWrap(True)  # a long text goes on in the next line
         self.tabs = QTabWidget(self)  # the pages with the tabs at the top
         # ---- tab "Per beat"
         self.beats_table = QTableWidget(self)
@@ -168,7 +171,8 @@ class AnalysisWindow(QWidget):
         text = f"Mean: {mean:.3f} s     SD: {sd:.3f} s     CV: {cv:.1f} %     RMSSD: {rmssd:.3f} s"
         gaps = [f"{i} to {i + 1}" for i in np.flatnonzero(self.beats.follows_gap)]
         if gaps:  # an empty list counts as False
-            text += "\nNot used, because a beat was missed in between: " + ", ".join(gaps)  # \n = a new line
+            # \n = a new line
+            text += "\nNot used, because a left-out peak is in between: " + ", ".join(gaps)
         self.interval_label.setText(text)
 
     def build_beats_tab(self):
@@ -177,6 +181,19 @@ class AnalysisWindow(QWidget):
         layout = QVBoxLayout(page)
         layout.addWidget(self.beats_table)
         layout.addWidget(self.outlier_label)
+        # flatnonzero: the positions of all True values; + 1 because beats are counted from 1
+        cut_beats = np.flatnonzero(self.beats.cut_off) + 1
+        cut_starts = np.flatnonzero(self.beats.cut_start) + 1
+        texts = []
+        if len(cut_starts) > 0:
+            texts.append("start hidden: beat " + ", ".join(str(number) for number in cut_starts))
+        if len(cut_beats) > 0:
+            texts.append("end hidden: beat " + ", ".join(str(number) for number in cut_beats))
+        if texts:  # without hidden parts there is nothing to explain
+            cut_label = QLabel("– = can't be measured, because the beat touches another peak     "
+                               + "     ".join(texts))
+            cut_label.setWordWrap(True)  # a long text goes on in the next line
+            layout.addWidget(cut_label)
         layout.addLayout(self.make_row([self.export_beats_txt, self.export_beats_csv, self.export_beats_xlsx]))
 
         beat_numbers = [str(i + 1) for i in range(self.number_of_beats)]
@@ -235,7 +252,20 @@ class AnalysisWindow(QWidget):
         self.show_table(self.stats_table, headers, metrics.STATISTICS, self.stats_data)
 
         freq = metrics.frequency(self.x_data, self.beats, self.included)
-        self.freq_label.setText(f"Frequency: f = {freq:.2f} [Hz]     Beats used: {self.beats_used()}")
+        self.freq_label.setText(f"Frequency: f = {freq:.2f} [Hz]     Beats used: {self.beats_used()}\n"
+                                f"Glitches left out by you: {self.times_text(self.glitch_times)}")
+
+    def times_text(self, times):
+        """How many peaks there are and when, for example "2 (at 14.5 s, 31.0 s)"."""
+        if len(times) == 0:
+            return "0"
+        return f"{len(times)} (at " + ", ".join(f"{time:.1f} s" for time in times) + ")"
+
+    def showEvent(self, event):
+        """Qt calls this when the window appears: only now the size of the letters is known."""
+        super().showEvent(event)  # first do what Qt normally does
+        for table in (self.beats_table, self.stats_table, self.intervals_table):
+            table.resizeColumnsToContents()  # wide enough, so no number is cut to "0..."
 
     def beats_used(self):
         """How many beats count in the statistics, for example "5 of 6"."""
@@ -274,7 +304,9 @@ class AnalysisWindow(QWidget):
         table.setVerticalHeaderLabels(row_labels)
         for i, line in enumerate(rows):
             for j, value in enumerate(line):
-                table.setItem(i, j, QTableWidgetItem(str(round(value, 5))))
+                # isnan: True when there is no number
+                text = "–" if np.isnan(value) else str(round(value, 5))
+                table.setItem(i, j, QTableWidgetItem(text))
         table.resizeColumnsToContents()  # wide enough for the titles and the numbers
 
     def ask_save_path(self, file_format, ending):
@@ -336,6 +368,7 @@ class AnalysisWindow(QWidget):
         rows.append([])  # an empty row
         rows.append(["Frequency [Hz]", metrics.frequency(self.x_data, self.beats, self.included)])
         rows.append(["Beats used", self.beats_used()])
+        rows.append(["Glitches", self.times_text(self.glitch_times)])
 
         try:
             excel.write_excel(file_path, [("Statistics", rows), ("Steps", self.steps_rows)])
@@ -363,6 +396,7 @@ class AnalysisWindow(QWidget):
         for name, value in zip(metrics.INTERVAL_STATISTICS, self.interval_stats):
             rows.append([name, value])
         rows.append(["Beats used", self.beats_used()])
+        rows.append(["Glitches", self.times_text(self.glitch_times)])
 
         try:
             excel.write_excel(file_path, [("Intervals", rows), ("Steps", self.steps_rows)])
@@ -431,10 +465,13 @@ class AnalysisWindow(QWidget):
         peak_y = self.y_data[indices]
         self.canvas.axis.plot(peak_x, peak_y, label="Contraction", color="#a80314")
         level = self.beats.levels[self.curr_peak - 1]  # beats are counted from 1, but arrays from 0
-        self.canvas.axis.fill_between(peak_x, peak_y, level, color="#d3c5fc")  # fill down to the level, not to 0
         # axhline: a horizontal line across the whole plot
         self.canvas.axis.axhline(level, color="black", linestyle="--", label="Resting level")
-        self.draw_relaxation(level)
+        beat = self.curr_peak - 1
+        if not self.beats.cut_off[beat] and not self.beats.cut_start[beat]:  # otherwise the area is unknown
+            self.canvas.axis.fill_between(peak_x, peak_y, level, color="#d3c5fc")  # fill down to the level, not to 0
+        if not self.beats.cut_off[beat]:  # T50 and T90 need only the end of the beat
+            self.draw_relaxation(level)
         self.canvas.axis.legend()
         self.canvas.draw()
 
@@ -443,11 +480,13 @@ class AnalysisWindow(QWidget):
         beat = self.curr_peak - 1  # beats are counted from 1, but arrays from 0
         row = self.per_contraction_data[beat]  # all metrics of this beat
         height, t50, t90, width = [row[metrics.METRICS.index(name)] for name in ("Amplitude", "T50", "T90", "FWHM")]
-        # in this plot the beat starts at time 0, so the peak is at "rise time"
-        peak_time = metrics.rise_time(self.x_data, self.beats)[beat]
+        # in this plot the beat starts at time 0, so this is the time of the peak
+        peak_time = self.x_data[self.beats.peaks[beat]] - self.x_data[self.beats.onsets[beat]]
         half = level + 0.5 * height  # half of the height, measured from the resting level
 
         # the FWHM line ends where the signal has fallen by 50 %, which is the T50 point
-        self.canvas.axis.plot([peak_time + t50 - width, peak_time + t50], [half, half], color="blue", label="FWHM")
+        if not np.isnan(width):
+            self.canvas.axis.plot([peak_time + t50 - width, peak_time + t50], [half, half], color="blue",
+                                  label="FWHM")
         self.canvas.axis.plot(peak_time + t50, half, "o", color="green", label="T50")
         self.canvas.axis.plot(peak_time + t90, level + 0.1 * height, "s", color="orange", label="T90")

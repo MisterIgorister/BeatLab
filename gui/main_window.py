@@ -30,6 +30,10 @@ EXTREMA = "extrema"
 CALIBRATE = "calibrate"
 ANALYSE = "analyse"
 
+# how close to a peak the user must click, in pixels on the screen (about the size of a marker);
+# it only helps to hit the peak and changes no results
+CLICK_DISTANCE = 15
+
 
 def unit_of(force_mode):
     """The unit of the signal: nN after calibration (Force mode), nm otherwise (Deflection mode)."""
@@ -54,8 +58,10 @@ class MainWindow(QMainWindow):
         self.loaded_state = None
         # the applied beats (onsets, peaks, ends), or None before "Apply beats" was pressed
         self.beats = None
-        # the settings used for the applied beats: (prominence, k, rest window), or None
+        # the settings used for the applied beats: (prominence, k, rest window, glitches), or None
         self.beat_settings = None
+        # the peaks that the user left out: their positions in y_data
+        self.glitches = []
 
         self.next_step = None
         self.file_name = ""  # the name of the loaded file
@@ -150,6 +156,8 @@ class MainWindow(QMainWindow):
         self.prominence_spin.valueChanged.connect(self.beat_settings_changed)
         self.k_spin.valueChanged.connect(self.beat_settings_changed)
         self.rest_spin.valueChanged.connect(self.beat_settings_changed)
+        # Matplotlib calls plot_clicked when the user clicks on the plot
+        self.canvas.mpl_connect("button_press_event", self.plot_clicked)
 
     def build_settings_panel(self):
         """Create the panel on the right with the settings of the processing steps."""
@@ -233,6 +241,8 @@ class MainWindow(QMainWindow):
         # file: a new recording can be loaded only when none is open; exporting is the opposite
         self.load_action.setEnabled(not file_open)
         self.recent_menu.setEnabled(not file_open and not self.recent_menu.isEmpty())
+        # with no recording open, there is nothing to close
+        self.restart_action.setEnabled(file_open)
         self.export_txt_action.setEnabled(file_open)
         self.export_csv_action.setEnabled(file_open)
         self.export_excel_action.setEnabled(file_open)
@@ -241,9 +251,11 @@ class MainWindow(QMainWindow):
         self.normalise_action.setEnabled(self.next_step == NORMALISE)
         self.baseline_action.setEnabled(self.next_step == BASELINE)
         self.extrema_action.setEnabled(self.can_apply_beats())
-        self.calibrate_action.setEnabled(self.next_step == CALIBRATE)
+        self.update_glitch_action()
+        # new beats in the preview must be applied first, otherwise the results would use the old ones
+        self.calibrate_action.setEnabled(self.next_step == CALIBRATE and not self.can_apply_beats())
         self.savgol_action.setEnabled(self.can_filter())
-        self.analyse_action.setEnabled(self.next_step == ANALYSE)
+        self.analyse_action.setEnabled(self.next_step == ANALYSE and not self.can_apply_beats())
 
         self.undo_action.setEnabled(len(self.history) > 0)
         self.redo_action.setEnabled(len(self.redo_list) > 0)
@@ -284,24 +296,26 @@ class MainWindow(QMainWindow):
 
         # the applied beats: filled markers
         if self.beats is not None:
-            self.plot_points(self.beats.onsets, "^", "orange", "Onsets", filled=True)
-            self.plot_points(self.beats.peaks, "o", "green", "Peaks", filled=True)
-            self.plot_points(self.beats.ends, "v", "purple", "Ends", filled=True)
+            # isin: True for every peak that is in the list of glitches; ~ means "not"
+            shown = ~np.isin(self.beats.peaks, self.glitches)  # a new glitch gets only its red cross
+            self.plot_points(self.beats.onsets[shown], "^", "orange", "Onsets", filled=True)
+            self.plot_points(self.beats.peaks[shown], "o", "green", "Peaks", filled=True)
+            # beats that were cut off have no real end; & means "and"
+            self.plot_points(self.beats.ends[shown & ~self.beats.cut_off], "v", "purple", "Ends", filled=True)
+
+        if len(self.glitches) > 0:  # the peaks that the user clicked away
+            self.plot_points(self.glitches, "x", "red", "Glitches", filled=True)
 
         # the preview: empty markers, only when the boxes show other values than the applied ones
         preview = self.get_preview()
         if preview is not None:
-            peaks, beats, dropped, message = preview  # take the four items apart
+            peaks, beats, message = preview  # take the three items apart
             if len(peaks) > 0:
                 self.plot_points(peaks, "o", "green", "Peaks (preview)", filled=False)
             if beats is not None:
                 self.plot_points(beats.onsets, "^", "orange", "Onsets (preview)", filled=False)
-                self.plot_points(beats.ends, "v", "purple", "Ends (preview)", filled=False)
+                self.plot_points(beats.ends[~beats.cut_off], "v", "purple", "Ends (preview)", filled=False)
                 message += ". Press Apply beats to keep them."
-            if dropped:  # the left-out peaks get a red cross
-                # dropped holds pairs (time, reason); searchsorted finds the index of each time in x_data
-                left_out = np.searchsorted(self.x_data, [time for time, reason in dropped])
-                self.plot_points(left_out, "x", "red", "Left out (preview)", filled=True)
             self.statusBar().showMessage("Preview: " + message)
 
         self.canvas.axis.legend()
@@ -366,14 +380,23 @@ class MainWindow(QMainWindow):
             gaps = np.array(info["gaps"], dtype=bool)  # 1 becomes True, 0 becomes False
             if len(gaps) == 0:  # an older file without gaps: all are False
                 gaps = np.zeros(len(onsets), dtype=bool)
+            cut_off = np.array(info["cut off"], dtype=bool)
+            cut_start = np.array(info["cut start"], dtype=bool)
+            if len(cut_start) == 0:
+                cut_start = np.zeros(len(onsets), dtype=bool)
+            if len(cut_off) == 0:  # an older file without this line: all are False
+                cut_off = np.zeros(len(onsets), dtype=bool)
             self.beats = Beats(onsets=onsets,
                                peaks=np.array(info["peaks"], dtype=int),
                                ends=np.array(info["ends"], dtype=int),
                                levels=levels,
-                               follows_gap=gaps)
+                               follows_gap=gaps,
+                               cut_off=cut_off,
+                               cut_start=cut_start)
             # the boxes show the values these beats were found with; this happens before next_step is set,
             # so the boxes don't draw a preview yet
             self.set_beat_boxes()
+            self.glitches = info["glitches"]
             self.beat_settings = self.get_beat_settings()
         self.next_step = info["next step"]
 
@@ -454,8 +477,10 @@ class MainWindow(QMainWindow):
         return self.next_step in (EXTREMA, CALIBRATE, ANALYSE)
 
     def get_beat_settings(self):
-        """The values of the three beat boxes as one tuple: (prominence, k, rest window)."""
-        return self.prominence_spin.value(), self.k_spin.value(), self.rest_spin.value()
+        """The three beat boxes and the glitches as one tuple: (prominence, k, rest window, glitches)."""
+        # tuple(): an unchangeable copy of the list
+        return (self.prominence_spin.value(), self.k_spin.value(), self.rest_spin.value(),
+                tuple(self.glitches))
 
     def set_beat_boxes(self):
         """Put the values of the last "Find beats" step into the three boxes (used after opening a file)."""
@@ -467,16 +492,16 @@ class MainWindow(QMainWindow):
                 return
 
     def get_preview(self):
-        """The estimated beats for the values in the boxes: (peaks, beats, dropped, message), or None."""
+        """The estimated beats for the values in the boxes: (peaks, beats, message), or None."""
         if not self.beat_step_reached():  # too early
             return None
         settings = self.get_beat_settings()
         if self.beats is not None and settings == self.beat_settings:  # already applied
             return None
-        prominence, k, rest_time = settings  # take the tuple apart
+        prominence, k, rest_time, glitches = settings  # take the tuple apart
         if prominence == 0:  # not chosen yet: no peaks, no beats, only a message
-            return np.array([], dtype=int), None, [], "Set the prominence or click Suggest."
-        return detection.estimate_beats(self.x_data, self.y_data, prominence, k, rest_time)
+            return np.array([], dtype=int), None, "Set the prominence or click Suggest."
+        return detection.estimate_beats(self.x_data, self.y_data, prominence, k, rest_time, glitches)
 
     def beat_settings_changed(self):
         """A value in one of the beat boxes has changed: draw the new preview."""
@@ -485,7 +510,71 @@ class MainWindow(QMainWindow):
         if self.get_preview() is None:  # the boxes are back at the applied values
             self.statusBar().clearMessage()  # the old "Preview: ..." text would be wrong now
         self.plot_data()
-        self.extrema_action.setEnabled(self.can_apply_beats())
+        self.update_step_buttons()
+
+    def can_mark_glitches(self):
+        """True when beats were found (applied or in the preview) and the signal is not calibrated yet."""
+        # after calibration the signal is in nN, but the prominence in the box is still in nm
+        if not self.beat_step_reached() or "Calibrate" in [name for name, values in self.done_steps]:
+            return False
+        # glitches: if the user marked all the peaks, he must be able to bring them back
+        return self.beats is not None or self.can_apply_beats() or len(self.glitches) > 0
+
+    def update_glitch_action(self):
+        """Make "Mark glitches" active or gray; when it goes gray, it is switched off too."""
+        can_mark = self.can_mark_glitches()
+        self.glitch_action.setEnabled(can_mark)
+        if not can_mark:
+            self.glitch_action.setChecked(False)
+
+    def mark_glitches(self, checked):
+        """The user switched "Mark glitches" on or off; the marking itself happens in plot_clicked()."""
+        if checked:
+            self.statusBar().showMessage("Click on a beat to leave it out, click on a red cross to include it again.")
+        else:
+            self.statusBar().clearMessage()
+
+    def plot_clicked(self, event):
+        """A click on a beat leaves it out (red cross); a click on a red cross includes it again."""
+        if not self.glitch_action.isChecked():  # "Mark glitches" is switched off
+            return
+        # zoom or pan is on, it is not the left button (1), or the click is outside the plot
+        if self.toolbar.mode or event.button != 1 or event.inaxes != self.canvas.axis:
+            return
+
+        # everything that can be clicked: the peaks and the glitches
+        peaks = detection.find_beat_peaks(self.y_data, self.prominence_spin.value())
+        points = np.union1d(peaks, self.glitches).astype(int)
+        if len(points) == 0:
+            return
+        # transData turns times and heights into pixels, so we can compare them with the mouse
+        pixels = self.canvas.axis.transData.transform(
+            np.column_stack([self.x_data[points], self.y_data[points]]))
+        # hypot: the straight distance (Pythagoras) from the mouse to every point
+        distances = np.hypot(pixels[:, 0] - event.x, pixels[:, 1] - event.y)
+        nearest = np.argmin(distances)  # the position of the smallest distance
+        if distances[nearest] > CLICK_DISTANCE:  # the click was not on a peak
+            return
+
+        before = self.get_state()  # photograph BEFORE the click changes anything
+        index = int(points[nearest])
+        # only the clicked peak changes; what happens to the peaks next to it is up to the user
+        if index in self.glitches:  # a red cross: it is a normal peak again
+            self.glitches.remove(index)
+        else:  # a beat: leave it out
+            self.glitches.append(index)
+            self.glitches.sort()
+
+        self.setFocus()  # the cursor leaves the number box, so Ctrl+Z works for our Undo
+        # drawing again would lose the zoom, so remember what is visible and put it back
+        x_limits, y_limits = self.canvas.axis.get_xlim(), self.canvas.axis.get_ylim()
+        self.beat_settings_changed()  # shows the new preview
+        if self.beats is not None and self.can_apply_beats():
+            self.apply_beats()  # the beats were applied before: use the new glitches at once
+            self.history[-1] = before  # Undo goes back to the moment before this click
+        self.canvas.axis.set_xlim(x_limits)
+        self.canvas.axis.set_ylim(y_limits)
+        self.canvas.draw()
 
     def apply_beats(self):
         """Keep the beats of the preview; they replace the beats applied before (if there were any)."""
@@ -493,12 +582,16 @@ class MainWindow(QMainWindow):
         if not self.can_apply_beats():  # nothing new to apply
             return
         before = self.get_state()  # photograph BEFORE the step changes anything
-        prominence, k, rest_time = self.get_beat_settings()
+        prominence, k, rest_time, glitches = self.get_beat_settings()
         self.beats = self.get_preview()[1]  # the beats of the preview
-        self.beat_settings = (prominence, k, rest_time)
+        self.beat_settings = (prominence, k, rest_time, glitches)
 
         self.save_state(before)  # the step is finished, so keep the photograph
-        self.add_step("Find beats", {"prominence": prominence, "k": k, "rest window": rest_time})
+        # the beats were changed again right away: the new line in the log replaces the old one
+        if self.done_steps[-1][0] == "Find beats":  # [-1] = the last step, [0] = its name
+            self.done_steps.pop()
+        self.add_step("Find beats", {"prominence": prominence, "k": k, "rest window": rest_time,
+                                     "glitches": len(glitches)})
         if self.next_step == EXTREMA:  # the first time; later the next step stays as it is
             if self.radio_f.isChecked():  # data loaded as force: no calibration needed
                 self.next_step = ANALYSE
@@ -516,7 +609,10 @@ class MainWindow(QMainWindow):
         beats = preview[1]  # counting starts at 0, so [1] is the second item: the beats
         if beats is None:  # peaks were found, but no complete beat
             return False
-        return self.beats is None or not beats.same_as(self.beats)
+        if self.beats is None:
+            return True
+        # new are other beats, or other glitches (item 3 of the settings)
+        return not beats.same_as(self.beats) or tuple(self.glitches) != self.beat_settings[3]
 
     def suggest_prominence(self):
         """Put a suggested prominence into the box; the user can still change it."""
@@ -565,6 +661,7 @@ class MainWindow(QMainWindow):
             self.show_error(str(error))  # show its message; the signal has not changed
             return
 
+        self.glitches = []  # the filter moves the peaks a little, so the old positions are wrong
         self.plot_data()
         self.save_state(before)  # the step is finished, so keep the photograph
         self.add_step("Savitzky-Golay filter", {"window length": window_length, "polynomial order": poly_order})
@@ -581,6 +678,7 @@ class MainWindow(QMainWindow):
             unit=unit_of(self.radio_f.isChecked()),
             file_name=self.file_name,
             steps_rows=self.get_steps_rows(),
+            glitch_times=self.x_data[list(self.beat_settings[3])],  # item 3 of the settings: the glitches
         )
         self.analysis_window.show()
         # when the analysis window closes, "Analyse data" can be chosen again
@@ -600,7 +698,9 @@ class MainWindow(QMainWindow):
     def get_info_lines(self):
         """Return the lines with "#" for an exported file: mode, next step, finished steps, beats."""
         mode = "Force" if self.radio_f.isChecked() else "Deflection"
-        return steps.info_lines(self.file_name, mode, self.next_step, self.done_steps, self.beats)
+        # the glitches of the APPLIED beats: item 3 of the settings (counting starts at 0)
+        glitches = self.beat_settings[3] if self.beat_settings is not None else ()
+        return steps.info_lines(self.file_name, mode, self.next_step, self.done_steps, self.beats, glitches)
 
     def get_steps_rows(self):
         """Return the rows of the Excel sheet "Steps" for the current recording."""
@@ -635,6 +735,7 @@ class MainWindow(QMainWindow):
         self.y_data = np.array([])
         self.beats = None
         self.beat_settings = None
+        self.glitches = []  # they belong to the closed recording
         self.loaded_state = None  # forget the original signal too
         self.history.clear()  # no recording: nothing left to undo
         self.redo_list.clear()  # ... or to redo
@@ -656,6 +757,7 @@ class MainWindow(QMainWindow):
             "y_data": self.y_data.copy(),
             "beats": self.beats,  # a Beats is never changed, only replaced, so no copy is needed
             "beat_settings": self.beat_settings,
+            "glitches": self.glitches.copy(),
             "next_step": self.next_step,
             "force_mode": self.radio_f.isChecked(),  # True = Force, False = Deflection
             "done_steps": self.done_steps.copy(),  # the lines of the processing log
@@ -672,6 +774,7 @@ class MainWindow(QMainWindow):
         self.y_data = state["y_data"]
         self.beats = state["beats"]
         self.beat_settings = state["beat_settings"]
+        self.glitches = state["glitches"].copy()
         self.next_step = state["next_step"]
         self.done_steps = state["done_steps"].copy()  # a copy, so new steps don't change the photograph
         self.update_log()
@@ -720,7 +823,9 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.load_action)
         self.recent_menu = file_menu.addMenu("Open recent")  # a menu inside a menu
         self.update_recent_menu()
-        file_menu.addAction(self.make_action("Restart", self.restart))
+        # self. keeps the action, so the tool bar can use it too
+        self.restart_action = self.make_action("Restart", self.restart)
+        file_menu.addAction(self.restart_action)
         file_menu.addSeparator()  # a thin line between groups of items
         # lambda: a small function without a name; it keeps "txt" ready until the item is chosen
         self.export_txt_action = self.make_action("Export data as txt...", lambda: self.export_data("txt"))
@@ -742,6 +847,8 @@ class MainWindow(QMainWindow):
         self.normalise_action = self.make_action("Normalise to zero", self.normalise_to_zero)
         self.baseline_action = self.make_action("Remove background", self.remove_background)
         self.extrema_action = self.make_action("Apply beats", self.apply_beats)
+        self.glitch_action = self.make_action("Mark glitches", self.mark_glitches)
+        self.glitch_action.setCheckable(True)  # a switch: it stays on until it is clicked again
         self.calibrate_action = self.make_action("Calibrate...", self.calibrate)
         self.savgol_action = self.make_action("Savitzky–Golay filter", self.apply_savgol)
         self.undo_action = self.make_action("Undo", self.undo, "Ctrl+Z")
@@ -753,6 +860,7 @@ class MainWindow(QMainWindow):
         process_menu.addAction(self.normalise_action)
         process_menu.addAction(self.baseline_action)
         process_menu.addAction(self.extrema_action)
+        process_menu.addAction(self.glitch_action)
         process_menu.addAction(self.calibrate_action)
         process_menu.addAction(self.savgol_action)
         process_menu.addSeparator()
@@ -788,19 +896,23 @@ class MainWindow(QMainWindow):
         gray = "#444444"
         green = "#2e8b57"
         self.set_icon(self.load_action, "mdi6.folder-open", blue, "Load data: open a recording")
+        self.set_icon(self.restart_action, "mdi6.restore", gray,
+                      "Restart: close this recording, so you can load another one")
         self.set_icon(self.normalise_action, "normalise.svg", None,
                       "Normalise to zero: move the signal down, so its lowest point is 0")
         self.set_icon(self.baseline_action, "background.svg", None,
                       "Remove background: subtract the dashed line from the signal")
         self.set_icon(self.extrema_action, "extrema.svg", None,
                       "Apply beats: keep the beats shown in the preview")
+        self.set_icon(self.glitch_action, "glitch.svg", None,
+                      "Mark glitches: switch it on, then click on a peak to leave it out or to include it again")
         self.set_icon(self.calibrate_action, "calibrate.svg", None,
                       "Calibrate: turn deflection [nm] into force [nN]")
         self.set_icon(self.savgol_action, "smooth.svg", None,
                       "Savitzky–Golay filter: make the signal smoother")
         self.set_icon(self.undo_action, "mdi6.undo", gray, "Undo the last step")
         self.set_icon(self.redo_action, "mdi6.redo", gray, "Redo the undone step")
-        self.set_icon(self.reset_action, "mdi6.restore", gray,
+        self.set_icon(self.reset_action, "mdi6.skip-backward-outline", gray,
                       "Reset processing: go back to the signal as it was after loading")
         self.set_icon(self.analyse_action, "mdi6.chart-box", green,
                       "Analyse data: open the window with the results")
@@ -819,10 +931,12 @@ class MainWindow(QMainWindow):
         self.set_icons()
 
         action_bar.addAction(self.load_action)
+        action_bar.addAction(self.restart_action)  # next to Load data: both are about the whole file
         action_bar.addSeparator()  # a thin vertical line
         action_bar.addAction(self.normalise_action)
         action_bar.addAction(self.baseline_action)
         action_bar.addAction(self.extrema_action)
+        action_bar.addAction(self.glitch_action)
         action_bar.addAction(self.calibrate_action)
         action_bar.addAction(self.savgol_action)
         action_bar.addSeparator()

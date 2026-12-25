@@ -12,6 +12,9 @@ from core.models import Beats
 REST_TIME = 0.3
 # the level and the noise need some points; fewer than this would give a meaningless noise
 MIN_REST_POINTS = 5
+# the signal is at rest when it is less than 3 x the noise above the resting level;
+# 3 is the usual choice for noise (99.7 % of normally distributed noise is within 3 standard deviations)
+REST_MARGIN = 3
 
 
 def find_beat_peaks(y, prominence, distance=5):
@@ -91,80 +94,99 @@ def find_end(y, peak, next_minimum, threshold):
     return i
 
 
-def find_beats(x, y, peaks, k, rest_time):
-    """The complete beats around the peaks; returns (beats, dropped).
+def measure_rest(x, y, all_peaks, rest_time):
+    """The usual resting level, the limit for "at rest" and the usual noise around every peak.
 
-    For every peak: the resting level and the noise are measured before its rise, and threshold = level + k x noise.
-    onset = last point at or below the threshold before the peak; end = first point back at or below it after the peak.
-    The onset is searched back to the previous kept peak (or the start of the recording), the end forward to the
-    next peak (or the end of the recording).
-    A peak is left out when its beat can't be measured: too little rest before it, the peak is not above the
-    threshold (noise), or the recording ends before the signal falls back.
-    beats  a Beats with the kept beats, or None when no beat was kept.
-    dropped  a list of pairs (time of the peak [s], reason), one for every peak that was left out.
+    all_peaks  all peaks, sorted, also the ones that the user left out.
+    Returns three arrays with one number per peak: (usual_levels, limits, usual_noises).
     """
-    onsets, kept_peaks, ends, levels, dropped = [], [], [], [], []
+    levels, noises = [], []
+    starts = [0] + list(all_peaks[:-1])  # where the space before every peak begins: at the peak before it
+    for start, peak in zip(starts, all_peaks):
+        foot = rough_foot(y, start + np.argmin(y[start:peak + 1]), peak)
+        level, noise = rest_level_and_noise(x, y, start, foot, rest_time)
+        levels.append(level)
+        noises.append(noise)
+    # the median of this space and of two spaces on each side: one space without rest can't change it much,
+    # and it follows the signal when its level or its noise changes during the recording
+    usual_levels = np.array([np.median(levels[max(i - 2, 0):i + 3]) for i in range(len(levels))])
+    usual_noises = np.array([np.median(noises[max(i - 2, 0):i + 3]) for i in range(len(noises))])
+    return usual_levels, usual_levels + REST_MARGIN * usual_noises, usual_noises
+
+
+def find_beats(x, y, all_peaks, k, rest_time, glitches):
+    """One beat for every peak that the user didn't leave out; returns a Beats, or None when there is no beat.
+
+    glitches  indices of the peaks that the user left out. The program itself leaves out nothing.
+    For every beat: threshold = resting level + k x noise. onset = last point at or below the threshold before
+    the peak; end = first point back at or below it after the peak.
+    cut_start  the signal was not at rest before the beat: its onset is the lowest point before the peak, and its
+    height is measured from the usual resting level around it.
+    cut_off  the signal didn't come back to rest after the beat: its end is the lowest point before the next peak.
+    """
+    usual_levels, limits, usual_noises = measure_rest(x, y, all_peaks, rest_time)
+    onsets, peaks, ends, levels, cut_off, cut_start = [], [], [], [], [], []
     last = len(y) - 1  # the index of the last point
-    for j, peak in enumerate(peaks):
-        # the previous KEPT peak, or the first point: a left-out noise peak must not cut the rest before this beat
-        left = kept_peaks[-1] if kept_peaks else 0
-        right = peaks[j + 1] if j < len(peaks) - 1 else last  # the next peak, or the last point
+
+    for i, peak in enumerate(all_peaks):
+        if peak in glitches:
+            continue
+        left = all_peaks[i - 1] if i > 0 else 0  # the peak before this one, or the first point
+        right = all_peaks[i + 1] if i < len(all_peaks) - 1 else last  # the next peak, or the last point
         # argmin gives the position of the lowest value inside the slice; + left turns it into an index of y
         minimum = left + np.argmin(y[left:peak + 1])  # the lowest point before this beat
         next_minimum = peak + np.argmin(y[peak:right + 1])  # the lowest point after it
-        foot = rough_foot(y, minimum, peak)  # where the rest before this beat ends, roughly
 
-        if foot - left + 1 < MIN_REST_POINTS:  # not enough points before the rise to measure the rest
-            if left == 0:  # the first beat: the recording starts during it
-                dropped.append((x[peak], "the recording starts during the beat"))
-            else:
-                dropped.append((x[peak], "too little rest before the beat"))
-            continue  # skip the rest of the loop and go to the next peak
-        level, noise = rest_level_and_noise(x, y, left, foot, rest_time)
+        # the resting level: measured just before this beat, when there are enough points at rest
+        level, noise = usual_levels[i], usual_noises[i]
+        at_rest = np.flatnonzero(y[left:peak + 1] <= limits[i])  # the points at rest before this beat
+        if len(at_rest) >= MIN_REST_POINTS:
+            first = left + at_rest[0]  # the tail of the beat before is not rest: start after it
+            foot = rough_foot(y, minimum, peak)  # where the rest before this beat ends, roughly
+            if foot - first + 1 >= MIN_REST_POINTS:
+                level, noise = rest_level_and_noise(x, y, first, foot, rest_time)
         threshold = level + k * noise
-        if y[peak] <= threshold:
-            dropped.append((x[peak], "the peak is not above the noise"))
-            continue
-        onset = find_onset(y, minimum, peak, threshold)
-        end = find_end(y, peak, next_minimum, threshold)
-        if y[end] > threshold and right == last:  # the last beat never comes back down
-            dropped.append((x[peak], "the recording ends during the beat"))
-            continue
+
+        onset, end = minimum, next_minimum  # used when the start or the end is hidden
+        if y[peak] > threshold:
+            onset = find_onset(y, minimum, peak, threshold)
+            end = find_end(y, peak, next_minimum, threshold)
+        limit_after = limits[i + 1] if i < len(all_peaks) - 1 else limits[i]
         onsets.append(onset)
-        kept_peaks.append(peak)
+        peaks.append(peak)
         ends.append(end)
-        levels.append(level)  # the resting level just before this beat
+        levels.append(level)
+        cut_start.append(len(at_rest) == 0)
+        cut_off.append(y[next_minimum] > max(limit_after, threshold))
 
-    if len(kept_peaks) == 0:
-        return None, dropped
-    beats = Beats(onsets=np.array(onsets, dtype=int), peaks=np.array(kept_peaks, dtype=int),
+    if len(peaks) == 0:
+        return None
+    return Beats(onsets=np.array(onsets, dtype=int), peaks=np.array(peaks, dtype=int),
                   ends=np.array(ends, dtype=int), levels=np.array(levels, dtype=float),
-                  follows_gap=find_gaps(peaks, kept_peaks))
-    return beats, dropped
+                  follows_gap=find_gaps(all_peaks, peaks),
+                  cut_off=np.array(cut_off, dtype=bool), cut_start=np.array(cut_start, dtype=bool))
 
 
-def estimate_beats(x, y, prominence, k, rest_time):
-    """Everything for the preview: returns (peaks, beats, dropped, message).
+def estimate_beats(x, y, prominence, k, rest_time, glitches):
+    """Everything for the preview: returns (peaks, beats, message).
 
-    peaks = all peaks found with the prominence; beats = the complete beats (or None); dropped = the left-out
-    peaks with their reasons; message = a short text for the status bar.
+    glitches = the peaks that the user left out; peaks = the other peaks found with the prominence;
+    beats = their beats (or None); message = a short text for the status bar.
     """
-    peaks = find_beat_peaks(y, prominence)
+    # the glitches stay in this list: they tell where the space of the beat next to them ends
+    all_peaks = np.union1d(find_beat_peaks(y, prominence), glitches).astype(int)
+    peaks = np.setdiff1d(all_peaks, glitches)  # all peaks that are not in the list of glitches
     if peaks.size == 0:
-        return peaks, None, [], "No peaks were found. Try a smaller prominence."
-    beats, dropped = find_beats(x, y, peaks, k, rest_time)
-    if beats is None:
-        return peaks, None, dropped, "No complete beats were found. Try another prominence."
+        return peaks, None, "No peaks were found. Try a smaller prominence."
+    beats = find_beats(x, y, all_peaks, k, rest_time, glitches)
     message = f"{len(beats)} beats"
-    if dropped:  # an empty list counts as False
-        message += f", {len(dropped)} left out (first: {dropped[0][0]:.1f} s, {dropped[0][1]})"
-        # sum counts the True values: how many intervals have a left-out peak inside
-        message += f", intervals not used: {np.sum(beats.follows_gap)}"
-    return peaks, beats, dropped, message
+    if len(glitches) > 0:
+        message += f", glitches: {len(glitches)}"
+    return peaks, beats, message
 
 
 def find_gaps(peaks, kept_peaks):
-    """One True / False per kept beat: True when a peak was left out between this beat and the one before it."""
+    """One True / False per kept beat: True when a left-out peak or a glitch is between this beat and the last one."""
     follows_gap = np.zeros(len(kept_peaks), dtype=bool)  # zeros as True / False: all False at the start
     for i in range(1, len(kept_peaks)):  # from 1: there is no beat before the first one
         previous, current = kept_peaks[i - 1], kept_peaks[i]
