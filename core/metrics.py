@@ -88,7 +88,11 @@ def time_after_peak(x, y, peak, last, height):
 
 def last_points(y, beats):
     """How far we may search after each peak: to the onset of the next beat, or to the end of the recording."""
-    return np.append(beats.onsets[1:], len(y) - 1)
+    last = np.append(beats.onsets[1:], len(y) - 1)
+    # a left-out peak stands between this beat and the next one: search only to the end of this beat, so we
+    # don't walk through that peak
+    peak_after = np.append(beats.follows_gap[1:], False)  # the last beat has no next beat
+    return np.where(peak_after, beats.ends, last)
 
 def relaxation_time(x, y, beats, fraction):
     """The time from each peak until the signal has fallen by this fraction of the amplitude [s].

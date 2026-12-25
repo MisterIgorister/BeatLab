@@ -1,4 +1,5 @@
 """Reading recordings from text and Excel files. No Qt: can be used and tested without any window."""
+import math
 from zipfile import BadZipFile
 
 from openpyxl import load_workbook
@@ -17,7 +18,10 @@ def split_line(line):
 
 def to_number(word):
     """Turn a word into a number; a decimal comma is fine too: "0,25" -> 0.25."""
-    return float(word.replace(",", "."))
+    number = float(word.replace(",", "."))
+    if not math.isfinite(number):  # "nan" and "inf" are numbers for Python, but we can't calculate with them
+        raise ValueError(f"Not a number: {word}")
+    return number
 
 
 def read_recording(file_path):

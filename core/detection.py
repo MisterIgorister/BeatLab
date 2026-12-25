@@ -177,6 +177,8 @@ def estimate_beats(x, y, prominence, k, rest_time, glitches):
     all_peaks = np.union1d(find_beat_peaks(y, prominence), glitches).astype(int)
     peaks = np.setdiff1d(all_peaks, glitches)  # all peaks that are not in the list of glitches
     if peaks.size == 0:
+        if len(glitches) > 0:
+            return peaks, None, "All peaks are left out. Click on a red cross to include one again."
         return peaks, None, "No peaks were found. Try a smaller prominence."
     beats = find_beats(x, y, all_peaks, k, rest_time, glitches)
     message = f"{len(beats)} beats"

@@ -253,9 +253,9 @@ class MainWindow(QMainWindow):
         self.extrema_action.setEnabled(self.can_apply_beats())
         self.update_glitch_action()
         # new beats in the preview must be applied first, otherwise the results would use the old ones
-        self.calibrate_action.setEnabled(self.next_step == CALIBRATE and not self.can_apply_beats())
+        self.calibrate_action.setEnabled(self.next_step == CALIBRATE and self.beats_are_current())
         self.savgol_action.setEnabled(self.can_filter())
-        self.analyse_action.setEnabled(self.next_step == ANALYSE and not self.can_apply_beats())
+        self.analyse_action.setEnabled(self.next_step == ANALYSE and self.beats_are_current())
 
         self.undo_action.setEnabled(len(self.history) > 0)
         self.redo_action.setEnabled(len(self.redo_list) > 0)
@@ -613,6 +613,14 @@ class MainWindow(QMainWindow):
             return True
         # new are other beats, or other glitches (item 3 of the settings)
         return not beats.same_as(self.beats) or tuple(self.glitches) != self.beat_settings[3]
+
+    def beats_are_current(self):
+        """True when the applied beats fit what the plot shows, so they can be calibrated and analysed."""
+        preview = self.get_preview()
+        if preview is None:  # no preview: the plot shows the applied beats
+            return True
+        # the preview has no beats at all (for example, all peaks are left out), or it has other beats
+        return preview[1] is not None and not self.can_apply_beats()
 
     def suggest_prominence(self):
         """Put a suggested prominence into the box; the user can still change it."""
